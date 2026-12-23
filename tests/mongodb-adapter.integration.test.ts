@@ -166,6 +166,37 @@ describe('MongoDbAdapter Integration Tests', () => {
         })
     })
 
+    describe('operations that could destroy existing data', () => {
+        const safeDbName = `${testDbName}_safe`
+        const otherDbName = `${testDbName}_other`
+
+        beforeAll(async () => {
+            createdDatabases.push(safeDbName, otherDbName)
+            await mongoEval(safeDbName, 'db.items.insertMany([{ a: 1 }, { a: 2 }])')
+            await mongoEval(otherDbName, 'db.items.insertOne({ b: 1 })')
+        })
+
+        it('should keep the database when renamed to its own name', async () => {
+            await expect(adapter.renameDatabase(safeDbName, safeDbName)).rejects.toThrow()
+            expect(await countDocuments(safeDbName, 'items')).toBe(2)
+        })
+
+        it('should refuse to rename onto an existing database', async () => {
+            await expect(adapter.renameDatabase(safeDbName, otherDbName)).rejects.toThrow(
+                /already exists/,
+            )
+            expect(await countDocuments(safeDbName, 'items')).toBe(2)
+            expect(await countDocuments(otherDbName, 'items')).toBe(1)
+        })
+
+        it('should refuse to clone onto an existing database', async () => {
+            await expect(adapter.cloneDatabase(safeDbName, otherDbName)).rejects.toThrow(
+                /already exists/,
+            )
+            expect(await countDocuments(otherDbName, 'items')).toBe(1)
+        })
+    })
+
     describe('export and import', () => {
         const exportFile = join(tmpdir(), `db_cli_mongo_export_${Date.now()}.archive`)
 

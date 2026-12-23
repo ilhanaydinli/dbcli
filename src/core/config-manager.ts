@@ -1,10 +1,11 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
 import { homedir } from 'os'
 import { dirname, join } from 'path'
 import { z } from 'zod'
 
 import { decrypt, encrypt, EncryptedFileError } from '@/helpers/crypto'
 import { KeychainHelper } from '@/helpers/keychain'
+import { setMongoUriPassword } from '@/helpers/mongo-uri'
 import { logError } from '@/helpers/utils'
 import type { DbConfig, Preferences } from '@/interfaces'
 import { ConfigFileSchema, DbConfigSchema, PreferencesSchema } from '@/interfaces'
@@ -46,7 +47,9 @@ export class ConfigManager {
             this.configs = result.connections
             this.preferences = result.preferences
         } catch (error) {
-            logError(`Error loading config: ${error}`)
+            const backupPath = `${this.configPath}.${Date.now()}.bak`
+            copyFileSync(this.configPath, backupPath)
+            logError(`Error loading config (backed up to ${backupPath}): ${error}`)
             this.configs = []
             this.preferences = {}
         }
@@ -107,7 +110,9 @@ export class ConfigManager {
                 await KeychainHelper.setPassword(config.id, config.password)
             }
 
-            this.configs.push(config)
+            const index = this.configs.findIndex((c) => c.id === config.id)
+            if (index === -1) this.configs.push(config)
+            else this.configs[index] = config
             this.saveConfigRaw()
         } catch (e) {
             logError(`Invalid configuration, not saving: ${e}`)
@@ -152,6 +157,7 @@ export class ConfigManager {
             configsToExport = this.configs.map((c) => ({
                 ...c,
                 password: '',
+                uri: c.uri && setMongoUriPassword(c.uri, ''),
             }))
         }
 

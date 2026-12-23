@@ -3,10 +3,18 @@ import { cpus, totalmem } from 'os'
 
 import { ConfigManager } from '@/core/config-manager'
 import { AdapterError } from '@/errors'
-import { assertValidDbName, logInfo, logWarn } from '@/helpers/utils'
+import {
+    assertDifferentDbNames,
+    assertValidDbName,
+    logInfo,
+    logWarn,
+    summarizeToolError,
+} from '@/helpers/utils'
 import type { DatabaseAdapter, DatabaseInfo, DbConfig } from '@/interfaces'
 
 const CONNECTION_TIMEOUT_MS = 10000
+const SESSION_RETRY_LIMIT = 5
+const SESSION_RETRY_DELAY_MS = 200
 
 const RESET_SCHEMAS_SQL = `
 DO $$
@@ -64,6 +72,7 @@ function buildFastImportPerlScript(): string {
 
 export class PostgresAdapter implements DatabaseAdapter {
     private static dependenciesChecked = false
+    connectionError?: string
     private psqlPath = 'psql'
     private pgDumpPath = 'pg_dump'
 
@@ -121,7 +130,7 @@ export class PostgresAdapter implements DatabaseAdapter {
                 {
                     env: this.getEnv(),
                     stdout: 'ignore',
-                    stderr: 'ignore',
+                    stderr: 'pipe',
                 },
             )
 
@@ -140,8 +149,10 @@ export class PostgresAdapter implements DatabaseAdapter {
                 this.verbose('Connection successful')
                 return true
             }
+            this.connectionError = summarizeToolError(await new Response(proc.stderr).text())
             return false
         } catch (error) {
+            this.connectionError = (error as Error).message
             if ((error as Error).message === 'Connection timeout') {
                 this.verbose(`Connection timed out after ${CONNECTION_TIMEOUT_MS / 1000}s`)
             }
@@ -159,7 +170,10 @@ export class PostgresAdapter implements DatabaseAdapter {
         this.verbose('Fetching database list with sizes...')
 
         const query = `
-            SELECT datname, pg_size_pretty(pg_database_size(datname)) as size
+            SELECT datname,
+                   CASE WHEN has_database_privilege(datname, 'CONNECT')
+                        THEN pg_size_pretty(pg_database_size(datname))
+                   END AS size
             FROM pg_database
             WHERE datistemplate = false
             ORDER BY datname;
@@ -274,98 +288,84 @@ export class PostgresAdapter implements DatabaseAdapter {
             this.verbose(`Using locale: ${safeLocale}`)
         }
 
-        const proc = Bun.spawn(
-            [this.psqlPath, ...this.getPsqlArgs(), '-d', 'postgres', '-c', query],
-            {
-                env: this.getEnv(),
-                ...this.getStdioConfig(),
-            },
-        )
-
-        const exitCode = await proc.exited
-        if (exitCode !== 0) {
-            throw new AdapterError(`Failed to create database ${dbName} (exit code ${exitCode})`)
-        }
+        await this.runAdminCommands([query], `Failed to create database '${dbName}'`)
         this.verbose(`Database '${dbName}' created successfully`)
     }
 
-    private async terminateConnections(dbName: string) {
+    private async runAdminCommands(commands: string[], failureMessage: string): Promise<void> {
         const proc = Bun.spawn(
             [
                 this.psqlPath,
                 ...this.getPsqlArgs(),
                 '-d',
                 'postgres',
-                '-c',
-                `SELECT pg_terminate_backend(pg_stat_activity.pid) FROM pg_stat_activity WHERE pg_stat_activity.datname = :'dbname' AND pid <> pg_backend_pid();`,
-                '-v',
-                `dbname=${dbName}`,
+                ...commands.flatMap((command) => ['-c', command]),
             ],
             {
                 env: this.getEnv(),
-                stdout: 'ignore',
-                stderr: 'ignore',
+                stdout: this.config.verbose ? 'inherit' : 'ignore',
+                stderr: 'pipe',
             },
         )
-        await proc.exited
+
+        const [exitCode, stderr] = await Promise.all([
+            proc.exited,
+            new Response(proc.stderr).text(),
+        ])
+        if (exitCode !== 0) {
+            throw new AdapterError(
+                `${failureMessage}: ${stderr.trim() || `psql exited with code ${exitCode}`}`,
+            )
+        }
+    }
+
+    // Terminates sessions and runs the command in one psql call, retrying because
+    // connection pools may reconnect in between.
+    private async runWithoutSessions(
+        dbName: string,
+        command: string,
+        failureMessage: string,
+    ): Promise<void> {
+        const commands = [
+            '\\set ON_ERROR_STOP off',
+            `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${dbName}' AND pid <> pg_backend_pid()`,
+            '\\set ON_ERROR_STOP on',
+            command,
+        ]
+
+        for (let attempt = 1; ; attempt++) {
+            try {
+                return await this.runAdminCommands(commands, failureMessage)
+            } catch (error) {
+                const inUse = /accessed by other users/i.test((error as Error).message)
+                if (!inUse || attempt === SESSION_RETRY_LIMIT) throw error
+                this.verbose(`'${dbName}' is still in use, retrying (${attempt})...`)
+                await Bun.sleep(SESSION_RETRY_DELAY_MS)
+            }
+        }
     }
 
     async dropDatabase(dbName: string): Promise<void> {
         assertValidDbName(dbName)
-        this.verbose(`Terminating connections to '${dbName}'...`)
-        await this.terminateConnections(dbName)
         this.verbose(`Dropping database '${dbName}'...`)
-
-        const proc = Bun.spawn(
-            [
-                this.psqlPath,
-                ...this.getPsqlArgs(),
-                '-d',
-                'postgres',
-                '-c',
-                `DROP DATABASE "${dbName}"`,
-            ],
-            {
-                env: this.getEnv(),
-                ...this.getStdioConfig(),
-            },
+        await this.runWithoutSessions(
+            dbName,
+            `DROP DATABASE "${dbName}"`,
+            `Failed to drop database '${dbName}'`,
         )
-        const exitCode = await proc.exited
-        if (exitCode !== 0) {
-            throw new AdapterError(
-                `Failed to drop database ${dbName}. Ensure no active sessions are connected.`,
-            )
-        }
         this.verbose(`Database '${dbName}' dropped`)
     }
 
     async renameDatabase(oldName: string, newName: string): Promise<void> {
         assertValidDbName(oldName)
         assertValidDbName(newName)
-        this.verbose(`Terminating connections to '${oldName}'...`)
-        await this.terminateConnections(oldName)
+        assertDifferentDbNames(oldName, newName)
         this.verbose(`Renaming '${oldName}' to '${newName}'...`)
-
-        const proc = Bun.spawn(
-            [
-                this.psqlPath,
-                ...this.getPsqlArgs(),
-                '-d',
-                'postgres',
-                '-c',
-                `ALTER DATABASE "${oldName}" RENAME TO "${newName}"`,
-            ],
-            {
-                env: this.getEnv(),
-                ...this.getStdioConfig(),
-            },
+        await this.runWithoutSessions(
+            oldName,
+            `ALTER DATABASE "${oldName}" RENAME TO "${newName}"`,
+            `Failed to rename database '${oldName}'`,
         )
-        const exitCode = await proc.exited
-        if (exitCode !== 0) {
-            throw new AdapterError(
-                `Failed to rename database. Ensure no active sessions are connected to '${oldName}'.`,
-            )
-        }
         this.verbose(`Database renamed to '${newName}'`)
     }
 
@@ -373,27 +373,10 @@ export class PostgresAdapter implements DatabaseAdapter {
         assertValidDbName(sourceName)
         assertValidDbName(targetName)
         this.verbose(`Cloning '${sourceName}' to '${targetName}'...`)
-
-        const proc = Bun.spawn(
-            [
-                this.psqlPath,
-                ...this.getPsqlArgs(),
-                '-d',
-                'postgres',
-                '-c',
-                `CREATE DATABASE "${targetName}" WITH TEMPLATE "${sourceName}"`,
-            ],
-            {
-                env: this.getEnv(),
-                ...this.getStdioConfig(),
-            },
+        await this.runAdminCommands(
+            [`CREATE DATABASE "${targetName}" WITH TEMPLATE "${sourceName}"`],
+            `Failed to clone database '${sourceName}'`,
         )
-        const exitCode = await proc.exited
-        if (exitCode !== 0) {
-            throw new AdapterError(
-                `Failed to clone database. Ensure no active sessions are connected to '${sourceName}'.`,
-            )
-        }
         this.verbose(`Database cloned to '${targetName}'`)
     }
 
@@ -487,6 +470,8 @@ export class PostgresAdapter implements DatabaseAdapter {
         )
 
         let aggressiveApplied = false
+        const restoreOnExit = (): void => this.restoreServerSync(dataDir)
+        process.once('exit', restoreOnExit)
         try {
             await this.applyAggressiveSettings(ramQuarterMB)
             aggressiveApplied = true
@@ -509,7 +494,25 @@ export class PostgresAdapter implements DatabaseAdapter {
                     )
                 }
             }
+            process.off('exit', restoreOnExit)
         }
+    }
+
+    // Leaving fsync off after an interrupted import would put every database at risk.
+    private restoreServerSync(dataDir: string): void {
+        logInfo('[PostgreSQL] Interrupted. Restoring server settings, please wait...')
+        Bun.spawnSync(this.getResetArgs(), { env: this.getEnv() })
+        Bun.spawnSync(['pg_ctl', '-D', dataDir, 'restart', '-m', 'fast', '-w'])
+    }
+
+    private getResetArgs(): string[] {
+        return [
+            this.psqlPath,
+            ...this.getPsqlArgs(),
+            '-d',
+            'postgres',
+            ...PostgresAdapter.AGGRESSIVE_RESET_STATEMENTS.flatMap((stmt) => ['-c', stmt]),
+        ]
     }
 
     private async getDataDirectory(): Promise<string> {
@@ -583,6 +586,9 @@ export class PostgresAdapter implements DatabaseAdapter {
         const exit = await proc.exited
         if (exit !== 0) {
             const err = await new Response(proc.stderr).text()
+            await this.resetAggressiveSettings().catch((e: Error) =>
+                logWarn(`[PostgreSQL] Could not undo ALTER SYSTEM changes: ${e.message}`),
+            )
             throw new AdapterError(
                 `ALTER SYSTEM failed (exit ${exit}): ${err.trim()}\n` +
                     'Likely cause: target PG is managed (Cloud SQL/RDS) and disallows ALTER SYSTEM.',
@@ -591,11 +597,7 @@ export class PostgresAdapter implements DatabaseAdapter {
     }
 
     private async resetAggressiveSettings(): Promise<void> {
-        const args = [this.psqlPath, ...this.getPsqlArgs(), '-d', 'postgres']
-        for (const stmt of PostgresAdapter.AGGRESSIVE_RESET_STATEMENTS) {
-            args.push('-c', stmt)
-        }
-        const proc = Bun.spawn(args, {
+        const proc = Bun.spawn(this.getResetArgs(), {
             env: this.getEnv(),
             stdout: 'ignore',
             stderr: 'pipe',

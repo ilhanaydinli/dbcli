@@ -1,17 +1,19 @@
-import { confirm, isCancel, select, spinner, text } from '@clack/prompts'
+import { confirm, isCancel, select, text } from '@clack/prompts'
 
+import { reportErrors } from '@/cli/report-errors'
 import { DatabaseItemAction } from '@/cli/types'
+import { withSpinner } from '@/helpers/utils'
 import type { DatabaseAdapter } from '@/interfaces'
 import { DbNameSchema, zodValidate } from '@/validations'
 
 type ActionContext = { adapter: DatabaseAdapter; dbName: string }
-type ActionOutcome = 'stay' | 'exit'
+type ActionOutcome = { focus: string } | 'stay'
 type ActionHandler = (ctx: ActionContext) => Promise<ActionOutcome>
 
 export async function showDatabaseActionMenu(
     adapter: DatabaseAdapter,
     dbName: string,
-): Promise<void> {
+): Promise<string> {
     while (true) {
         const action = await select({
             message: `Action for database: ${dbName}`,
@@ -23,12 +25,13 @@ export async function showDatabaseActionMenu(
             ],
         })
 
-        if (isCancel(action) || action === DatabaseItemAction.Back) return
+        if (isCancel(action) || action === DatabaseItemAction.Back) return dbName
 
         const handler = actions[action as DatabaseItemAction]
         if (!handler) continue
 
-        if ((await handler({ adapter, dbName })) === 'exit') return
+        const outcome = await reportErrors(() => handler({ adapter, dbName }))
+        if (outcome && outcome !== 'stay') return outcome.focus
     }
 }
 
@@ -47,27 +50,34 @@ async function cloneDatabase({ adapter, dbName }: ActionContext): Promise<Action
 
     if (isCancel(value)) return 'stay'
 
-    const s = spinner()
-    s.start(`Cloning '${dbName}' to '${value}'...`)
-    await adapter.cloneDatabase(dbName, value as string)
-    s.stop(`Database cloned successfully to '${value}'.`)
-    return 'stay'
+    await withSpinner(
+        `Cloning '${dbName}' to '${value}'...`,
+        () => adapter.cloneDatabase(dbName, value as string),
+        `Database cloned successfully to '${value}'.`,
+        'Clone failed.',
+    )
+    return { focus: value as string }
 }
 
 async function renameDatabase({ adapter, dbName }: ActionContext): Promise<ActionOutcome> {
     const value = await text({
         message: `Enter new name for '${dbName}'`,
         initialValue: dbName,
-        validate: (value) => zodValidate(DbNameSchema, value),
+        validate: (value) =>
+            value === dbName
+                ? 'New name must be different from the current name.'
+                : zodValidate(DbNameSchema, value),
     })
 
     if (isCancel(value)) return 'stay'
 
-    const s = spinner()
-    s.start(`Renaming '${dbName}' to '${value}'...`)
-    await adapter.renameDatabase(dbName, value as string)
-    s.stop('Database renamed successfully.')
-    return 'exit'
+    await withSpinner(
+        `Renaming '${dbName}' to '${value}'...`,
+        () => adapter.renameDatabase(dbName, value as string),
+        `Database renamed to '${value}'.`,
+        'Rename failed.',
+    )
+    return { focus: value as string }
 }
 
 async function deleteDatabase({ adapter, dbName }: ActionContext): Promise<ActionOutcome> {
@@ -78,9 +88,11 @@ async function deleteDatabase({ adapter, dbName }: ActionContext): Promise<Actio
 
     if (isCancel(shouldDelete) || !shouldDelete) return 'stay'
 
-    const s = spinner()
-    s.start(`Deleting database '${dbName}'...`)
-    await adapter.dropDatabase(dbName)
-    s.stop(`Database '${dbName}' deleted.`)
-    return 'exit'
+    await withSpinner(
+        `Deleting database '${dbName}'...`,
+        () => adapter.dropDatabase(dbName),
+        `Database '${dbName}' deleted.`,
+        'Delete failed.',
+    )
+    return { focus: dbName }
 }

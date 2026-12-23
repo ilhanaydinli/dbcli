@@ -2,6 +2,7 @@
 import { note, outro } from '@clack/prompts'
 
 import { App } from '@/cli/app'
+import { onKey } from '@/helpers/keyboard'
 import { checkForUpdate, readPendingUpdate } from '@/helpers/update-checker'
 import { logError, logInfo } from '@/helpers/utils'
 
@@ -23,6 +24,16 @@ function setupGracefulShutdown(): void {
 
     process.on('SIGINT', () => shutdown('SIGINT'))
     process.on('SIGTERM', () => shutdown('SIGTERM'))
+
+    // Raw mode turns Ctrl+C into a key press, so child processes never receive a SIGINT.
+    onKey(
+        (key) => key.ctrl === true && key.name === 'c',
+        () => {
+            process.stdout.write('\x1b[?25h\n')
+            if (Bun.which('pkill')) Bun.spawnSync(['pkill', '-P', String(process.pid)])
+            process.exit(130)
+        },
+    )
 }
 
 setupGracefulShutdown()

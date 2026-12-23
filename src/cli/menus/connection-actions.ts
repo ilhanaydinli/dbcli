@@ -1,8 +1,11 @@
 import { confirm, isCancel, password, select } from '@clack/prompts'
 
 import { addConnection } from '@/cli/menus/connection'
+import { reportErrors } from '@/cli/report-errors'
 import { ConnectionItemAction } from '@/cli/types'
 import { ConfigManager } from '@/core/config-manager'
+import { KeychainHelper } from '@/helpers/keychain'
+import { setMongoUriPassword } from '@/helpers/mongo-uri'
 import { formatConnectionLabel, logSuccess } from '@/helpers/utils'
 import type { DbConfig } from '@/interfaces'
 
@@ -27,7 +30,8 @@ export async function showConnectionActionMenu(config: DbConfig): Promise<void> 
         if (isCancel(action) || action === ConnectionItemAction.Back) return
 
         const handler = actions[action as ConnectionItemAction]
-        if (handler) await handler(current)
+        const target = current
+        if (handler) await reportErrors(() => handler(target))
 
         current = configManager.getConfig(config.id)
     }
@@ -40,12 +44,7 @@ const actions: Partial<Record<ConnectionItemAction, ActionHandler>> = {
 }
 
 async function editConnection(config: DbConfig): Promise<void> {
-    await configManager.removeConfig(config.id)
     await addConnection(config)
-
-    if (!configManager.getConfig(config.id)) {
-        await configManager.addConfig(config)
-    }
 }
 
 async function updatePassword(config: DbConfig): Promise<void> {
@@ -55,9 +54,22 @@ async function updatePassword(config: DbConfig): Promise<void> {
 
     if (isCancel(pw)) return
 
-    config.password = (pw as string) || ''
-    await configManager.updateConfig(config)
-    logSuccess(`Password updated for '${config.name}'.`)
+    const newPassword = (pw as string) || ''
+    if (!newPassword) {
+        const clear = await confirm({
+            message: `No password entered. Remove the saved password of '${config.name}'?`,
+            initialValue: false,
+        })
+        if (isCancel(clear) || !clear) return
+    }
+
+    await configManager.updateConfig({
+        ...config,
+        password: newPassword,
+        uri: config.uri && setMongoUriPassword(config.uri, newPassword),
+    })
+    if (!newPassword) await KeychainHelper.deletePassword(config.id)
+    logSuccess(`Password ${newPassword ? 'updated' : 'removed'} for '${config.name}'.`)
 }
 
 async function removeConnection(config: DbConfig): Promise<void> {

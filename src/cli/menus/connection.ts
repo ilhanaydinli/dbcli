@@ -1,20 +1,24 @@
-import { confirm, isCancel, password, select, spinner, text } from '@clack/prompts'
+import { confirm, isCancel, password, select, text } from '@clack/prompts'
 import { randomUUID } from 'crypto'
 
 import { AdapterFactory } from '@/adapters/adapter-factory'
 import { detectMongoAuthSource } from '@/adapters/mongodb-adapter'
 import { showConnectionActionMenu } from '@/cli/menus/connection-actions'
-import { selectWithSearch } from '@/cli/prompts'
+import { connectionFailure, selectWithSearch } from '@/cli/prompts'
+import { reportErrors } from '@/cli/report-errors'
 import { ConnectionMenuAction } from '@/cli/types'
-import { runWizard } from '@/cli/wizard'
+import { runWizard, type WizardStepResult } from '@/cli/wizard'
 import { ConfigManager } from '@/core/config-manager'
+import { ConnectionError } from '@/errors'
 import {
     formatConnectionLabel,
     logSuccess,
+    logWarn,
     parseConnectionUrl,
     parseMongoUrl,
     parseMSSQLUrl,
     parseMySQLUrl,
+    withCancellableSpinner,
 } from '@/helpers/utils'
 import type { DbConfig } from '@/interfaces'
 import { DbType } from '@/interfaces'
@@ -31,6 +35,8 @@ import {
 const configManager = ConfigManager.getInstance()
 
 export async function showConnectionMenu(): Promise<void> {
+    let lastSelected: string | undefined
+
     while (true) {
         const configs = configManager.getConfigs()
 
@@ -50,14 +56,16 @@ export async function showConnectionMenu(): Promise<void> {
                 hint: c.group,
             })),
             pinnedBottom: [{ label: '← Back', value: ConnectionMenuAction.Back }],
+            initialValue: configs.some((c) => c.id === lastSelected) ? lastSelected : undefined,
         })
 
         if (isCancel(value) || value === ConnectionMenuAction.Back) return
 
+        lastSelected = value as string
         if (value === ConnectionMenuAction.Add) {
-            await addConnection()
+            await reportErrors(() => addConnection())
         } else if (value === ConnectionMenuAction.AddFromUrl) {
-            await addConnectionFromUrl()
+            await reportErrors(addConnectionFromUrl)
         } else {
             const config = configManager.getConfig(value as string)
             if (config) await showConnectionActionMenu(config)
@@ -65,89 +73,54 @@ export async function showConnectionMenu(): Promise<void> {
     }
 }
 
-async function addConnectionFromUrl(): Promise<void> {
-    const url = await text({
-        message: 'Paste connection URL',
-        placeholder:
-            'postgresql://..., mongodb://..., mysql://..., or mssql://user:password@host:1433/database',
-        validate: (value) => {
-            if (!value) return 'URL is required'
-            if (
-                !parseConnectionUrl(value) &&
-                !parseMongoUrl(value) &&
-                !parseMySQLUrl(value) &&
-                !parseMSSQLUrl(value)
-            )
-                return 'Invalid connection URL'
-            return undefined
-        },
-    })
+function draftFromUrl(url: string): Partial<DbConfig> | null {
+    const mongo = parseMongoUrl(url)
+    if (mongo) return { ...mongo, type: DbType.MongoDB, uri: url }
 
-    if (isCancel(url)) return
-
-    const urlStr = url as string
-    const isMongoUrl = urlStr.startsWith('mongodb://') || urlStr.startsWith('mongodb+srv://')
-    const isMySQLUrl = urlStr.startsWith('mysql://')
-    const isMariaDBUrl = urlStr.startsWith('mariadb://')
-    const isMSSQLUrl = urlStr.startsWith('mssql://') || urlStr.startsWith('sqlserver://')
-
-    if (isMongoUrl) {
-        const parsed = parseMongoUrl(urlStr)!
-        await addConnection({
-            type: DbType.MongoDB,
-            host: parsed.host,
-            port: parsed.port,
-            user: parsed.user,
-            password: parsed.password,
-            database: parsed.database,
-            ssl: parsed.ssl,
-            uri: urlStr,
-        })
-    } else if (isMySQLUrl || isMariaDBUrl) {
-        const parsed = parseMySQLUrl(urlStr)!
-        await addConnection({
-            type: isMariaDBUrl ? DbType.MariaDB : DbType.MySQL,
-            host: parsed.host,
-            port: parsed.port,
-            user: parsed.user,
-            password: parsed.password,
-            database: parsed.database,
-            ssl: parsed.ssl,
-        })
-    } else if (isMSSQLUrl) {
-        const parsed = parseMSSQLUrl(urlStr)!
-        await addConnection({
-            type: DbType.MSSQL,
-            host: parsed.host,
-            port: parsed.port,
-            user: parsed.user,
-            password: parsed.password,
-            database: parsed.database,
-            ssl: parsed.ssl,
-        })
-    } else {
-        const parsed = parseConnectionUrl(urlStr)!
-        await addConnection({
-            host: parsed.host,
-            port: parsed.port,
-            user: parsed.user,
-            password: parsed.password,
-            database: parsed.database,
-            ssl: parsed.ssl,
-        })
+    const mysql = parseMySQLUrl(url)
+    if (mysql) {
+        return { ...mysql, type: url.startsWith('mariadb:') ? DbType.MariaDB : DbType.MySQL }
     }
+
+    const mssql = parseMSSQLUrl(url)
+    if (mssql) return { ...mssql, type: DbType.MSSQL }
+
+    const postgres = parseConnectionUrl(url)
+    return postgres && { ...postgres, type: DbType.Postgres }
+}
+
+async function addConnectionFromUrl(): Promise<void> {
+    const draft: Partial<DbConfig> = {}
+    let url: string | undefined
+
+    await runWizard([
+        async () => {
+            const value = await text({
+                message: 'Paste connection URL',
+                placeholder:
+                    'postgresql://..., mongodb://..., mysql://..., or mssql://user:password@host:1433/database',
+                initialValue: url,
+                validate: (value) => {
+                    if (!value) return 'URL is required'
+                    return draftFromUrl(value.trim()) ? undefined : 'Invalid connection URL'
+                },
+            })
+            if (isCancel(value)) return false
+            url = (value as string).trim()
+            Object.assign(draft, { uri: undefined }, draftFromUrl(url))
+            return true
+        },
+        () => askName(draft, draft.name ?? `${draft.database} @ ${draft.host}`),
+        () => askGroup(draft),
+        () => testAndSave(draft),
+    ])
 }
 
 export async function addConnection(initialValues?: Partial<DbConfig>): Promise<void> {
     const draft: Partial<DbConfig> = { ...initialValues }
 
     await runWizard([
-        () =>
-            askText(draft, 'name', {
-                message: 'Connection Name (e.g. Local Postgres)',
-                initialValue: draft.name,
-                validate: (value) => zodValidate(ConnectionNameSchema, value),
-            }),
+        () => askName(draft, draft.name),
         async () => {
             const type = await select({
                 message: 'Database Type',
@@ -161,22 +134,31 @@ export async function addConnection(initialValues?: Partial<DbConfig>): Promise<
                 ],
             })
             if (isCancel(type)) return false
+            if (draft.type && draft.type !== type) {
+                draft.port = undefined
+                draft.database = undefined
+                draft.user = undefined
+                draft.uri = undefined
+                draft.authSource = undefined
+            }
             draft.type = type as DbType
             return true
         },
-        () => addConnectionOfType(draft),
+        () =>
+            draft.type === DbType.MongoDB
+                ? addMongoConnection(draft)
+                : addSqlConnection(draft, sqlDefaults[draft.type as SqlDbType]),
     ])
 }
 
-async function addConnectionOfType(draft: Partial<DbConfig>): Promise<boolean> {
-    const name = draft.name as string
+type SqlDbType = Exclude<DbType, DbType.MongoDB>
+type SqlDefaults = { port: number; database: string; user?: string }
 
-    if (draft.type === DbType.MongoDB) return addMongoConnection(name, draft)
-    if (draft.type === DbType.MySQL || draft.type === DbType.MariaDB) {
-        return addMySQLConnection(name, draft.type, draft)
-    }
-    if (draft.type === DbType.MSSQL) return addMSSQLConnection(name, draft)
-    return addPostgresConnection(name, draft)
+const sqlDefaults: Record<SqlDbType, SqlDefaults> = {
+    [DbType.Postgres]: { port: 5432, database: 'postgres', user: 'postgres' },
+    [DbType.MySQL]: { port: 3306, database: 'mysql', user: 'root' },
+    [DbType.MariaDB]: { port: 3306, database: 'mysql', user: 'root' },
+    [DbType.MSSQL]: { port: 1433, database: 'master', user: 'sa' },
 }
 
 type TextField = 'name' | 'host' | 'database' | 'user' | 'authSource' | 'uri'
@@ -204,7 +186,9 @@ async function askPort(draft: Partial<DbConfig>, initialValue: string): Promise<
 }
 
 async function askPassword(draft: Partial<DbConfig>): Promise<boolean> {
-    const value = await password({ message: 'Password' })
+    const value = await password({
+        message: draft.password ? 'Password (leave empty to keep the current one)' : 'Password',
+    })
     if (isCancel(value)) return false
     draft.password = (value as string) || draft.password || ''
     return true
@@ -224,165 +208,54 @@ async function askGroup(draft: Partial<DbConfig>): Promise<boolean> {
     return true
 }
 
-async function addPostgresConnection(
-    name: string,
-    initialValues?: Partial<DbConfig>,
-): Promise<boolean> {
-    const draft: Partial<DbConfig> = { ...initialValues }
+function askName(draft: Partial<DbConfig>, initialValue?: string): Promise<boolean> {
+    return askText(draft, 'name', {
+        message: 'Connection Name (e.g. Local Postgres)',
+        initialValue,
+        validate: (value) => zodValidate(ConnectionNameSchema, value),
+    })
+}
 
-    const completed = await runWizard([
-        () =>
-            askText(draft, 'host', {
-                message: 'Host',
-                initialValue: draft.host || 'localhost',
-                validate: (value) => zodValidate(HostSchema, value),
-            }),
-        () => askPort(draft, String(draft.port || 5432)),
-        () =>
-            askText(draft, 'database', {
-                message: 'Maintenance Database',
-                initialValue: draft.database || 'postgres',
-                validate: (value) => zodValidate(DatabaseSchema, value),
-            }),
+function askHost(draft: Partial<DbConfig>): Promise<boolean> {
+    return askText(draft, 'host', {
+        message: 'Host',
+        initialValue: draft.host || 'localhost',
+        validate: (value) => zodValidate(HostSchema, value),
+    })
+}
+
+function askDatabase(
+    draft: Partial<DbConfig>,
+    message: string,
+    fallback: string,
+): Promise<boolean> {
+    return askText(draft, 'database', {
+        message,
+        initialValue: draft.database || fallback,
+        validate: (value) => zodValidate(DatabaseSchema, value),
+    })
+}
+
+function addSqlConnection(draft: Partial<DbConfig>, defaults: SqlDefaults): Promise<boolean> {
+    return runWizard([
+        () => askHost(draft),
+        () => askPort(draft, String(draft.port || defaults.port)),
+        () => askDatabase(draft, 'Maintenance Database', defaults.database),
         () =>
             askText(draft, 'user', {
                 message: 'Username',
-                initialValue: draft.user,
+                initialValue: draft.user || defaults.user,
                 validate: (value) => zodValidate(UsernameSchema, value),
             }),
         () => askPassword(draft),
         () => askSsl(draft, 'Use SSL?'),
         () => askGroup(draft),
+        () => testAndSave(draft),
     ])
-
-    if (!completed) return false
-
-    const config: DbConfig = {
-        id: draft.id || randomUUID(),
-        name,
-        type: DbType.Postgres,
-        host: draft.host as string,
-        port: Number(draft.port),
-        database: draft.database as string,
-        user: draft.user as string,
-        password: draft.password || '',
-        ssl: draft.ssl ?? false,
-        verbose: false,
-        group: draft.group || undefined,
-    }
-
-    await testAndSaveConfig(config, () => addPostgresConnection(name, config))
-    return true
 }
 
-async function addMySQLConnection(
-    name: string,
-    type: DbType.MySQL | DbType.MariaDB,
-    initialValues?: Partial<DbConfig>,
-): Promise<boolean> {
-    const draft: Partial<DbConfig> = { ...initialValues }
-
-    const completed = await runWizard([
-        () =>
-            askText(draft, 'host', {
-                message: 'Host',
-                initialValue: draft.host || 'localhost',
-                validate: (value) => zodValidate(HostSchema, value),
-            }),
-        () => askPort(draft, String(draft.port || 3306)),
-        () =>
-            askText(draft, 'database', {
-                message: 'Maintenance Database',
-                initialValue: draft.database || 'mysql',
-                validate: (value) => zodValidate(DatabaseSchema, value),
-            }),
-        () =>
-            askText(draft, 'user', {
-                message: 'Username',
-                initialValue: draft.user || 'root',
-                validate: (value) => zodValidate(UsernameSchema, value),
-            }),
-        () => askPassword(draft),
-        () => askSsl(draft, 'Use SSL?'),
-        () => askGroup(draft),
-    ])
-
-    if (!completed) return false
-
-    const config: DbConfig = {
-        id: draft.id || randomUUID(),
-        name,
-        type,
-        host: draft.host as string,
-        port: Number(draft.port),
-        database: draft.database as string,
-        user: draft.user as string,
-        password: draft.password || '',
-        ssl: draft.ssl ?? false,
-        verbose: false,
-        group: draft.group || undefined,
-    }
-
-    await testAndSaveConfig(config, () => addMySQLConnection(name, type, config))
-    return true
-}
-
-async function addMSSQLConnection(
-    name: string,
-    initialValues?: Partial<DbConfig>,
-): Promise<boolean> {
-    const draft: Partial<DbConfig> = { ...initialValues }
-
-    const completed = await runWizard([
-        () =>
-            askText(draft, 'host', {
-                message: 'Host',
-                initialValue: draft.host || 'localhost',
-                validate: (value) => zodValidate(HostSchema, value),
-            }),
-        () => askPort(draft, String(draft.port || 1433)),
-        () =>
-            askText(draft, 'database', {
-                message: 'Maintenance Database',
-                initialValue: draft.database || 'master',
-                validate: (value) => zodValidate(DatabaseSchema, value),
-            }),
-        () =>
-            askText(draft, 'user', {
-                message: 'Username',
-                initialValue: draft.user || 'sa',
-                validate: (value) => zodValidate(UsernameSchema, value),
-            }),
-        () => askPassword(draft),
-        () => askSsl(draft, 'Use SSL/Encrypt?'),
-        () => askGroup(draft),
-    ])
-
-    if (!completed) return false
-
-    const config: DbConfig = {
-        id: draft.id || randomUUID(),
-        name,
-        type: DbType.MSSQL,
-        host: draft.host as string,
-        port: Number(draft.port),
-        database: draft.database as string,
-        user: draft.user as string,
-        password: draft.password || '',
-        ssl: draft.ssl ?? false,
-        verbose: false,
-        group: draft.group || undefined,
-    }
-
-    await testAndSaveConfig(config, () => addMSSQLConnection(name, config))
-    return true
-}
-
-async function addMongoConnection(
-    name: string,
-    initialValues?: Partial<DbConfig>,
-): Promise<boolean> {
-    let useUri = !!initialValues?.uri
+async function addMongoConnection(draft: Partial<DbConfig>): Promise<boolean> {
+    let useUri = !!draft.uri
 
     return runWizard([
         async () => {
@@ -394,87 +267,53 @@ async function addMongoConnection(
             useUri = answer as boolean
             return true
         },
-        () =>
-            useUri
-                ? addMongoConnectionFromUri(name, initialValues)
-                : addMongoConnectionFromFields(name, initialValues),
+        () => (useUri ? addMongoConnectionFromUri(draft) : addMongoConnectionFromFields(draft)),
     ])
 }
 
-async function addMongoConnectionFromUri(
-    name: string,
-    initialValues?: Partial<DbConfig>,
-): Promise<boolean> {
-    const draft: Partial<DbConfig> = { ...initialValues }
-
-    const completed = await runWizard([
-        () =>
-            askText(draft, 'uri', {
+function addMongoConnectionFromUri(draft: Partial<DbConfig>): Promise<boolean> {
+    return runWizard([
+        async () => {
+            const previousUri = draft.uri
+            const answered = await askText(draft, 'uri', {
                 message: 'MongoDB URI',
                 placeholder: 'mongodb://user:password@host:27017/mydb',
                 initialValue: draft.uri,
-                validate: (value) => zodValidate(MongoUriSchema, value),
-            }),
-        () =>
-            askText(draft, 'database', {
-                message: 'Default Database',
-                initialValue:
-                    draft.database || parseMongoUrl(draft.uri as string)?.database || 'admin',
-                validate: (value) => zodValidate(DatabaseSchema, value),
-            }),
+                validate: (value) =>
+                    zodValidate(MongoUriSchema, value) ??
+                    (parseMongoUrl(value as string) ? undefined : 'Invalid MongoDB URI'),
+            })
+            if (!answered) return false
+            if (draft.uri === previousUri) return true
+
+            const parsed = parseMongoUrl(draft.uri as string)
+            Object.assign(draft, parsed, {
+                password: parsed?.password || draft.password,
+                authSource: undefined,
+            })
+            return true
+        },
+        () => askDatabase(draft, 'Default Database', 'admin'),
         () => askGroup(draft),
+        () => testAndSave(draft),
     ])
-
-    if (!completed) return false
-
-    const parsed = parseMongoUrl(draft.uri as string)
-
-    const config: DbConfig = {
-        id: draft.id || randomUUID(),
-        name,
-        type: DbType.MongoDB,
-        host: parsed?.host || 'localhost',
-        port: parsed?.port || 27017,
-        user: parsed?.user || '',
-        password: parsed?.password || draft.password || '',
-        database: draft.database as string,
-        ssl: parsed?.ssl ?? false,
-        verbose: false,
-        group: draft.group || undefined,
-        uri: draft.uri as string,
-        authSource: draft.authSource,
-    }
-
-    await testAndSaveConfig(config, () => addMongoConnectionFromUri(name, config))
-    return true
 }
 
-async function addMongoConnectionFromFields(
-    name: string,
-    initialValues?: Partial<DbConfig>,
-): Promise<boolean> {
-    const draft: Partial<DbConfig> = { ...initialValues }
-
-    const completed = await runWizard([
-        () =>
-            askText(draft, 'host', {
-                message: 'Host',
-                initialValue: draft.host || 'localhost',
-                validate: (value) => zodValidate(HostSchema, value),
-            }),
+function addMongoConnectionFromFields(draft: Partial<DbConfig>): Promise<boolean> {
+    return runWizard([
+        () => askHost(draft),
         () => askPort(draft, String(draft.port || 27017)),
-        () =>
-            askText(draft, 'database', {
-                message: 'Default Database',
-                initialValue: draft.database || 'admin',
-                validate: (value) => zodValidate(DatabaseSchema, value),
-            }),
+        () => askDatabase(draft, 'Default Database', 'admin'),
         () =>
             askText(draft, 'user', {
                 message: 'Username (leave empty if no auth)',
                 initialValue: draft.user,
             }),
-        () => askPassword(draft),
+        async () => {
+            if (draft.user) return askPassword(draft)
+            draft.password = ''
+            return 'skip'
+        },
         async () => {
             if (!draft.user) {
                 draft.authSource = undefined
@@ -488,115 +327,107 @@ async function addMongoConnectionFromFields(
         },
         () => askSsl(draft, 'Use TLS/SSL?'),
         () => askGroup(draft),
+        () => testAndSave({ ...draft, uri: undefined }),
     ])
+}
 
-    if (!completed) return false
-
-    const config: DbConfig = {
+function buildConfig(draft: Partial<DbConfig>): DbConfig {
+    return {
         id: draft.id || randomUUID(),
-        name,
-        type: DbType.MongoDB,
-        host: draft.host as string,
+        name: draft.name as string,
+        type: draft.type as DbType,
+        host: draft.host || 'localhost',
         port: Number(draft.port),
         database: draft.database as string,
         user: draft.user || '',
         password: draft.password || '',
         ssl: draft.ssl ?? false,
-        verbose: false,
+        verbose: draft.verbose ?? configManager.getConfigs().some((c) => c.verbose),
         group: draft.group || undefined,
+        uri: draft.uri || undefined,
         authSource: draft.authSource || undefined,
     }
-
-    await testAndSaveConfig(config, () => addMongoConnectionFromFields(name, config))
-    return true
 }
 
-async function withDetectedAuthSource(
-    config: DbConfig,
-    s: ReturnType<typeof spinner>,
-): Promise<DbConfig> {
+async function withDetectedAuthSource(config: DbConfig): Promise<DbConfig> {
     if (config.type !== DbType.MongoDB) return config
 
-    s.message('Detecting authentication database...')
     const authSource = await detectMongoAuthSource(config)
     return authSource ? { ...config, authSource } : config
 }
 
-async function testAndSaveConfig(config: DbConfig, retryFn: () => Promise<unknown>): Promise<void> {
-    const s = spinner()
-    s.start('Testing connection...')
+async function testAndSave(draft: Partial<DbConfig>): Promise<WizardStepResult> {
+    const config = buildConfig(draft)
+    AdapterFactory.createAdapter(config)
 
-    const resolved = await withDetectedAuthSource(config, s)
-    s.message('Testing connection...')
+    const verified = await reportErrors(() =>
+        withCancellableSpinner(
+            'Testing connection...',
+            async () => {
+                const resolved = await withDetectedAuthSource(config)
+                const adapter = AdapterFactory.createAdapter(resolved)
+                if (!(await adapter.testConnection())) {
+                    throw new ConnectionError(connectionFailure(adapter))
+                }
+                return resolved
+            },
+            'Connection verified!',
+            'Connection could not be verified.',
+        ),
+    )
 
-    const adapter = AdapterFactory.createAdapter(resolved)
-
-    if (await adapter.testConnection()) {
-        s.stop(
-            resolved.authSource
-                ? `Connection verified (auth source: '${resolved.authSource}')!`
-                : 'Connection verified!',
-        )
-        await configManager.addConfig(resolved)
-        logSuccess('Connection added successfully!')
-    } else {
-        s.error('Connection failed.')
-        const retry = await confirm({
-            message: 'Would you like to edit the connection details?',
-            initialValue: true,
-        })
-
-        if (isCancel(retry)) return
-
-        if (retry) {
-            await retryFn()
-            return
-        }
-
-        const save = await confirm({
-            message: 'Save connection anyway?',
-            initialValue: false,
-        })
-
-        if (isCancel(save)) return
-
-        if (save) {
-            await configManager.addConfig(resolved)
-            logSuccess('Connection added (unverified).')
-        }
+    if (verified) {
+        await configManager.addConfig(verified)
+        const authNote = verified.authSource ? ` (auth source: '${verified.authSource}')` : ''
+        logSuccess(`Connection '${verified.name}' saved${authNote}.`)
+        return true
     }
+
+    const next = await select({
+        message: 'What would you like to do?',
+        options: [
+            { label: 'Edit the details', value: 'edit' },
+            { label: 'Save anyway', value: 'save' },
+            { label: 'Discard', value: 'discard' },
+        ],
+    })
+
+    if (isCancel(next)) return false
+    if (next === 'edit') return 'restart'
+
+    if (next === 'save') {
+        await configManager.addConfig(config)
+        logSuccess(`Connection '${config.name}' saved (unverified).`)
+    } else {
+        logWarn('Changes discarded.')
+    }
+    return true
 }
 
 async function selectGroup(currentGroup?: string): Promise<string | null> {
-    const configs = configManager.getConfigs()
-    const existingGroups = [...new Set(configs.map((c) => c.group).filter(Boolean))] as string[]
+    const existingGroups = new Set(configManager.getConfigs().map((c) => c.group))
+    existingGroups.add(currentGroup)
 
-    const options = [
-        { label: 'No Group', value: '' },
-        ...(existingGroups.length > 0 ? existingGroups.map((g) => ({ label: g, value: g })) : []),
-        { label: '+ Create New Group', value: '__new__' },
-    ]
-
-    const selected = await select({
-        message: 'Connection Group',
-        options,
-        initialValue: currentGroup || '',
-    })
-
-    if (isCancel(selected)) return null
-
-    if (selected === '__new__') {
-        const groupName = await text({
-            message: 'Enter group name (e.g. production, staging, dev)',
-            validate: (value) => {
-                if (!value || !value.trim()) return 'Group name is required'
-                return undefined
-            },
+    while (true) {
+        const selected = await select({
+            message: 'Connection Group',
+            options: [
+                { label: 'No Group', value: '' },
+                ...[...existingGroups]
+                    .filter((g): g is string => !!g)
+                    .map((g) => ({ label: g, value: g })),
+                { label: '+ Create New Group', value: '__new__' },
+            ],
+            initialValue: currentGroup || '',
         })
 
-        if (isCancel(groupName)) return null
-        return (groupName as string).trim()
-    }
+        if (isCancel(selected)) return null
+        if (selected !== '__new__') return selected as string
 
-    return selected as string
+        const groupName = await text({
+            message: 'Enter group name (e.g. production, staging, dev)',
+            validate: (value) => (value?.trim() ? undefined : 'Group name is required'),
+        })
+        if (!isCancel(groupName)) return (groupName as string).trim()
+    }
 }

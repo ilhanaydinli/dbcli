@@ -1,4 +1,4 @@
-type WizardStepResult = boolean | 'skip'
+export type WizardStepResult = boolean | 'skip' | 'restart'
 export type WizardStep = () => Promise<WizardStepResult>
 
 export async function runWizard(steps: WizardStep[]): Promise<boolean> {
@@ -16,6 +16,12 @@ export async function runWizard(steps: WizardStep[]): Promise<boolean> {
             }
             if (index === 0) return false
             index--
+            continue
+        }
+
+        if (result === 'restart') {
+            goingBack = false
+            index = 0
             continue
         }
 

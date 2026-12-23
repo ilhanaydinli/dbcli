@@ -102,7 +102,8 @@ describe('PostgresAdapter Integration Tests', () => {
             })
             const result = await badAdapter.testConnection()
             expect(result).toBe(false)
-        })
+            expect(badAdapter.connectionError).toContain('could not translate host name')
+        }, 15000)
     })
 
     describe('listDatabases', () => {
@@ -154,6 +155,66 @@ describe('PostgresAdapter Integration Tests', () => {
             const databases = await adapter.listDatabases()
             expect(databases.some((db) => db.name === cloneDbName)).toBe(false)
             expect(databases.some((db) => db.name === renameDbName)).toBe(true)
+        })
+    })
+
+    describe('databases with active sessions', () => {
+        const busyDbName = `${testDbName}_busy`
+        const busyRenamedDbName = `${testDbName}_busy_renamed`
+
+        async function holdSession(dbName: string): Promise<void> {
+            void runSql(dbName, 'select pg_sleep(30)')
+            const countSql = `select count(*) from pg_stat_activity where datname = '${dbName}'`
+            while ((await runSql('postgres', countSql)) === '0') await Bun.sleep(50)
+        }
+
+        it('should include the server error when an operation fails', async () => {
+            await adapter.createDatabase(busyDbName)
+            createdDatabases.push(busyDbName)
+
+            await expect(adapter.renameDatabase(busyDbName, testDbName)).rejects.toThrow(
+                /already exists/,
+            )
+        })
+
+        it('should rename a database that has an open session', async () => {
+            await holdSession(busyDbName)
+            await adapter.renameDatabase(busyDbName, busyRenamedDbName)
+            createdDatabases.push(busyRenamedDbName)
+
+            const names = (await adapter.listDatabases()).map((db) => db.name)
+            expect(names).toContain(busyRenamedDbName)
+            expect(names).not.toContain(busyDbName)
+        })
+
+        it('should drop a database that has an open session', async () => {
+            await holdSession(busyRenamedDbName)
+            await adapter.dropDatabase(busyRenamedDbName)
+
+            const names = (await adapter.listDatabases()).map((db) => db.name)
+            expect(names).not.toContain(busyRenamedDbName)
+        })
+    })
+
+    describe('listDatabases with limited privileges', () => {
+        const role = `${testDbName}_limited`
+
+        afterAll(async () => {
+            await runSql('postgres', `DROP ROLE IF EXISTS "${role}"`)
+        })
+
+        it('should list databases the user cannot connect to', async () => {
+            await runSql('postgres', `CREATE ROLE "${role}" LOGIN PASSWORD 'limited'`)
+            await runSql('postgres', `REVOKE CONNECT ON DATABASE "${testDbName}" FROM PUBLIC`)
+
+            const limited = new PostgresAdapter({
+                ...testConfig,
+                user: role,
+                password: 'limited',
+                database: 'postgres',
+            })
+            const databases = await limited.listDatabases()
+            expect(databases.find((db) => db.name === testDbName)?.size).toBe('N/A')
         })
     })
 
