@@ -1,11 +1,17 @@
 import { note } from '@clack/prompts'
+import { rm } from 'fs/promises'
 import * as os from 'os'
 import * as path from 'path'
 
 import { AdapterError } from '@/errors'
 import { isAuthenticationFailure, resolveMongoAuthSource } from '@/helpers/mongo-auth-source'
 import { buildMongoHostUri, buildMongoUri } from '@/helpers/mongo-uri'
-import { assertValidDbName, logInfo } from '@/helpers/utils'
+import {
+    assertDifferentDbNames,
+    assertValidDbName,
+    logInfo,
+    summarizeToolError,
+} from '@/helpers/utils'
 import type {
     AdapterHooks,
     DatabaseAdapter,
@@ -19,6 +25,7 @@ const PLACEHOLDER_COLLECTION = '_init'
 
 export class MongoDbAdapter implements DatabaseAdapter {
     private static dependenciesChecked = false
+    connectionError?: string
     private mongoshPath = 'mongosh'
     private mongodumpPath = 'mongodump'
     private mongorestorePath = 'mongorestore'
@@ -110,7 +117,7 @@ export class MongoDbAdapter implements DatabaseAdapter {
                 ],
                 {
                     stdout: 'ignore',
-                    stderr: 'ignore',
+                    stderr: 'pipe',
                 },
             )
 
@@ -129,8 +136,10 @@ export class MongoDbAdapter implements DatabaseAdapter {
                 this.verbose('Connection successful')
                 return true
             }
+            this.connectionError = summarizeToolError(await new Response(proc.stderr).text())
             return false
         } catch (error) {
+            this.connectionError = (error as Error).message
             if ((error as Error).message === 'Connection timeout') {
                 this.verbose(`Connection timed out after ${CONNECTION_TIMEOUT_MS / 1000}s`)
             }
@@ -221,19 +230,11 @@ export class MongoDbAdapter implements DatabaseAdapter {
     async renameDatabase(oldName: string, newName: string): Promise<void> {
         assertValidDbName(oldName)
         assertValidDbName(newName)
+        assertDifferentDbNames(oldName, newName)
         this.verbose(`Renaming '${oldName}' to '${newName}' (dump → restore → drop)...`)
 
-        const tmpFile = path.join(os.tmpdir(), `mongo_rename_${Date.now()}.archive`)
-
-        await this.dumpDatabase(oldName, tmpFile)
-        await this.restoreDatabase(tmpFile, oldName, newName)
+        await this.copyDatabase(oldName, newName)
         await this.dropDatabase(oldName)
-
-        await Bun.file(tmpFile)
-            .exists()
-            .then((exists) => {
-                if (exists) Bun.spawn(['rm', tmpFile])
-            })
 
         this.verbose(`Database renamed to '${newName}'`)
     }
@@ -243,18 +244,24 @@ export class MongoDbAdapter implements DatabaseAdapter {
         assertValidDbName(targetName)
         this.verbose(`Cloning '${sourceName}' to '${targetName}'...`)
 
-        const tmpFile = path.join(os.tmpdir(), `mongo_clone_${Date.now()}.archive`)
-
-        await this.dumpDatabase(sourceName, tmpFile)
-        await this.restoreDatabase(tmpFile, sourceName, targetName)
-
-        await Bun.file(tmpFile)
-            .exists()
-            .then((exists) => {
-                if (exists) Bun.spawn(['rm', tmpFile])
-            })
+        await this.copyDatabase(sourceName, targetName)
 
         this.verbose(`Database cloned to '${targetName}'`)
+    }
+
+    private async copyDatabase(sourceName: string, targetName: string): Promise<void> {
+        const databases = await this.listDatabases()
+        if (databases.some((db) => db.name === targetName)) {
+            throw new AdapterError(`Database '${targetName}' already exists`)
+        }
+
+        const tmpFile = path.join(os.tmpdir(), `mongo_copy_${crypto.randomUUID()}.archive`)
+        try {
+            await this.dumpDatabase(sourceName, tmpFile)
+            await this.restoreDatabase(tmpFile, sourceName, targetName)
+        } finally {
+            await rm(tmpFile, { force: true })
+        }
     }
 
     async export(outputFile: string): Promise<void> {
@@ -308,15 +315,7 @@ export class MongoDbAdapter implements DatabaseAdapter {
             )
         }
 
-        const failed = parseInt(
-            errorOutput.match(/(\d+) document\(s\) failed to restore/)?.[1] ?? '0',
-            10,
-        )
-        if (failed > 0) {
-            throw new AdapterError(
-                `mongorestore could not restore ${failed} document(s) into '${targetDb}'${errorOutput ? `: ${errorOutput.trim()}` : ''}`,
-            )
-        }
+        assertAllDocumentsRestored(errorOutput, targetDb)
 
         await this.dropPlaceholderCollection()
         this.verbose('Import completed successfully')
@@ -406,6 +405,8 @@ export class MongoDbAdapter implements DatabaseAdapter {
                 `mongorestore failed with exit code ${exitCode}${errorOutput ? `: ${errorOutput.trim()}` : ''}`,
             )
         }
+
+        assertAllDocumentsRestored(errorOutput, toDb)
     }
 
     checkDependencies(): void {
@@ -429,6 +430,15 @@ export class MongoDbAdapter implements DatabaseAdapter {
         }
 
         MongoDbAdapter.dependenciesChecked = true
+    }
+}
+
+function assertAllDocumentsRestored(output: string, dbName: string): void {
+    const failed = Number(output.match(/(\d+) document\(s\) failed to restore/)?.[1] ?? 0)
+    if (failed > 0) {
+        throw new AdapterError(
+            `mongorestore could not restore ${failed} document(s) into '${dbName}': ${output.trim()}`,
+        )
     }
 }
 

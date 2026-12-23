@@ -5,7 +5,7 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 
 import { AdapterError } from '@/errors'
-import { assertValidDbName, formatFileSize, logInfo } from '@/helpers/utils'
+import { assertDifferentDbNames, assertValidDbName, formatFileSize, logInfo } from '@/helpers/utils'
 import type { DatabaseAdapter, DatabaseInfo, DbConfig, ImportOptions } from '@/interfaces'
 
 const CONNECTION_TIMEOUT_MS = 10000
@@ -58,6 +58,7 @@ interface PrimaryKeyInfo {
 interface UniqueIndexInfo {
     tableObjectId: number
     indexName: string
+    filter: string | null
     columns: string[]
 }
 
@@ -74,6 +75,8 @@ interface ForeignKeyInfo {
 }
 
 export class MSSQLAdapter implements DatabaseAdapter {
+    connectionError?: string
+
     constructor(private config: DbConfig) {}
 
     private getDriverConfig(database?: string): sql.config {
@@ -129,7 +132,8 @@ export class MSSQLAdapter implements DatabaseAdapter {
             this.verbose('Connection successful')
             return true
         } catch (error) {
-            this.verbose(`Connection failed: ${(error as Error).message}`)
+            this.connectionError = (error as Error).message
+            this.verbose(`Connection failed: ${this.connectionError}`)
             return false
         }
     }
@@ -214,6 +218,7 @@ export class MSSQLAdapter implements DatabaseAdapter {
     async renameDatabase(oldName: string, newName: string): Promise<void> {
         assertValidDbName(oldName)
         assertValidDbName(newName)
+        assertDifferentDbNames(oldName, newName)
         this.verbose(`Renaming '${oldName}' to '${newName}'...`)
 
         await this.withPool('master', async (pool) => {
@@ -221,7 +226,13 @@ export class MSSQLAdapter implements DatabaseAdapter {
             const newIdent = quoteIdent(newName)
             await pool.request().batch(
                 `ALTER DATABASE ${oldIdent} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
-                     ALTER DATABASE ${oldIdent} MODIFY NAME = ${newIdent};
+                     BEGIN TRY
+                         ALTER DATABASE ${oldIdent} MODIFY NAME = ${newIdent};
+                     END TRY
+                     BEGIN CATCH
+                         ALTER DATABASE ${oldIdent} SET MULTI_USER;
+                         THROW;
+                     END CATCH;
                      ALTER DATABASE ${newIdent} SET MULTI_USER;`,
             )
         })
@@ -305,8 +316,9 @@ export class MSSQLAdapter implements DatabaseAdapter {
                     if (!table) continue
                     const tableIdent = `${quoteIdent(table.schema)}.${quoteIdent(table.name)}`
                     const cols = idx.columns.map(quoteIdent).join(', ')
+                    const filter = idx.filter ? ` WHERE ${idx.filter}` : ''
                     await writeLine(
-                        `CREATE UNIQUE INDEX ${quoteIdent(idx.indexName)} ON ${tableIdent} (${cols});`,
+                        `CREATE UNIQUE INDEX ${quoteIdent(idx.indexName)} ON ${tableIdent} (${cols})${filter};`,
                     )
                     await writeLine(`GO`)
                 }
@@ -509,12 +521,14 @@ export class MSSQLAdapter implements DatabaseAdapter {
         const result = await pool.request().query<{
             object_id: number
             index_name: string
+            filter_definition: string | null
             column_name: string
             key_ordinal: number
         }>(`
             SELECT
                 t.object_id,
                 i.name AS index_name,
+                i.filter_definition,
                 c.name AS column_name,
                 ic.key_ordinal
             FROM sys.tables t
@@ -524,7 +538,7 @@ export class MSSQLAdapter implements DatabaseAdapter {
             WHERE t.is_ms_shipped = 0
               AND i.is_unique = 1
               AND i.is_primary_key = 0
-              AND i.is_unique_constraint = 0
+              AND ic.is_included_column = 0
               AND i.type IN (1, 2)
             ORDER BY t.object_id, i.name, ic.key_ordinal;
         `)
@@ -534,7 +548,12 @@ export class MSSQLAdapter implements DatabaseAdapter {
             const key = `${row.object_id}:${row.index_name}`
             let idx = idxMap.get(key)
             if (!idx) {
-                idx = { tableObjectId: row.object_id, indexName: row.index_name, columns: [] }
+                idx = {
+                    tableObjectId: row.object_id,
+                    indexName: row.index_name,
+                    filter: row.filter_definition,
+                    columns: [],
+                }
                 idxMap.set(key, idx)
             }
             idx.columns.push(row.column_name)

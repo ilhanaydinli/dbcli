@@ -1,7 +1,5 @@
 import { z } from 'zod'
 
-export const RequiredStringSchema = z.string().min(1, 'This field is required')
-
 export const DbNameSchema = z
     .string()
     .min(1, 'Name is required')

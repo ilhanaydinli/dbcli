@@ -1,20 +1,21 @@
-import { isCancel, select, text } from '@clack/prompts'
+import { isCancel, select } from '@clack/prompts'
 import { dirname } from 'path'
 
 import { AdapterFactory } from '@/adapters/adapter-factory'
 import {
-    fetchDatabaseList,
+    confirmGoBack,
+    createDatabaseWizard,
+    loadDatabases,
     pickConfig,
-    selectLocale,
     selectPath,
     selectWithSearch,
 } from '@/cli/prompts'
+import { reportErrors } from '@/cli/report-errors'
 import { runWizard } from '@/cli/wizard'
 import { ConfigManager } from '@/core/config-manager'
-import { logSuccess, withSpinner, withTimedSpinner } from '@/helpers/utils'
-import type { DatabaseAdapter, DbConfig } from '@/interfaces'
+import { withTimedSpinner } from '@/helpers/utils'
+import type { DbConfig } from '@/interfaces'
 import { DbType } from '@/interfaces'
-import { DbNameSchema, zodValidate } from '@/validations'
 
 const configManager = ConfigManager.getInstance()
 
@@ -36,21 +37,17 @@ export async function showImportMenu(): Promise<void> {
         reset?: boolean
     } = {}
 
-    const completed = await runWizard([
+    await runWizard([
         async () => {
-            const picked = await pickConfig()
+            const picked = await pickConfig(draft.config)
             if (!picked) return false
             draft.config = picked.config
             return picked.prompted ? true : 'skip'
         },
         async () => {
             const adapter = AdapterFactory.createAdapter(draft.config as DbConfig)
-            const databases = await withSpinner(
-                'Testing connection and fetching databases...',
-                () => fetchDatabaseList(adapter),
-                'Databases fetched.',
-                'Failed to fetch databases.',
-            )
+            const databases = await loadDatabases(adapter)
+            if (!databases) return false
 
             while (true) {
                 const target = await selectWithSearch<string>({
@@ -70,7 +67,7 @@ export async function showImportMenu(): Promise<void> {
                     return true
                 }
 
-                const created = await createTargetDatabase(adapter)
+                const created = await createDatabaseWizard(adapter)
                 if (created) {
                     draft.targetDb = created
                     return true
@@ -107,34 +104,25 @@ export async function showImportMenu(): Promise<void> {
             draft.reset = reset as boolean
             return true
         },
+        async () => {
+            const targetConfig = {
+                ...(draft.config as DbConfig),
+                database: draft.targetDb as string,
+            }
+            const imported = await reportErrors(async () => {
+                await withTimedSpinner(
+                    `Importing into '${targetConfig.database}'...`,
+                    () =>
+                        AdapterFactory.createAdapter(targetConfig).import(
+                            draft.filePath as string,
+                            { reset: draft.reset },
+                        ),
+                    'Import completed successfully!',
+                    'Import failed.',
+                )
+                return true
+            })
+            return imported ?? !(await confirmGoBack())
+        },
     ])
-
-    if (!completed) return
-
-    const targetConfig = { ...(draft.config as DbConfig), database: draft.targetDb as string }
-    const targetAdapter = AdapterFactory.createAdapter(targetConfig)
-
-    await withTimedSpinner(
-        `Importing into '${targetConfig.database}'...`,
-        () => targetAdapter.import(draft.filePath as string, { reset: draft.reset }),
-        'Import completed successfully!',
-        'Import failed.',
-    )
-}
-
-async function createTargetDatabase(adapter: DatabaseAdapter): Promise<string | null> {
-    const name = await text({
-        message: 'Enter new database name',
-        validate: (value) => zodValidate(DbNameSchema, value),
-    })
-    if (isCancel(name)) return null
-
-    const localeResult = await selectLocale(adapter)
-    if (!localeResult) return null
-
-    await adapter.createDatabase(name as string, { locale: localeResult.locale })
-    logSuccess(
-        `Database '${name}' created with locale '${localeResult.locale || localeResult.serverDefault}' (UTF8).`,
-    )
-    return name as string
 }

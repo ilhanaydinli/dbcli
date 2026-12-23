@@ -1,7 +1,7 @@
 {
     "name": "@ilhanaydinli/dbcli",
-    "version": "1.11.1",
-    "description": "A powerful, interactive CLI tool for managing database connections, imports, exports, and operations.",
+    "version": "1.12.0",
+    "description": "Clone, rename, import and export PostgreSQL, MySQL, MariaDB, MongoDB and SQL Server databases from one interactive terminal menu.",
     "module": "src/index.ts",
     "type": "module",
     "bin": {
@@ -24,7 +24,14 @@
         "bun",
         "import",
         "export",
-        "backup"
+        "backup",
+        "restore",
+        "clone-database",
+        "rename-database",
+        "pg-dump",
+        "mysqldump",
+        "mongodump",
+        "terminal"
     ],
     "license": "MIT",
     "author": "İlhan Aydınlı",
@@ -54,23 +61,23 @@
     },
     "devDependencies": {
         "@eslint/js": "^10.0.1",
-        "@intellectronica/ruler": "^0.3.44",
+        "@intellectronica/ruler": "^0.3.46",
         "@types/bun": "latest",
-        "@types/mssql": "^12.3.0",
-        "eslint": "^10.8.0",
-        "eslint-config-prettier": "^10.1.8",
-        "eslint-plugin-prettier": "^5.5.6",
+        "@types/mssql": "^12.3.2",
+        "eslint": "^10.17.0",
+        "eslint-config-prettier": "^10.2.0",
+        "eslint-plugin-prettier": "^5.5.7",
         "eslint-plugin-simple-import-sort": "^14.0.0",
-        "globals": "^17.8.0",
-        "knip": "^6.29.0",
-        "prettier": "^3.9.6",
+        "globals": "^17.15.1",
+        "knip": "^6.58.0",
+        "prettier": "^3.10.3",
         "typescript": "^6.0.3",
-        "typescript-eslint": "^8.65.0"
+        "typescript-eslint": "^8.77.0"
     },
     "dependencies": {
-        "@clack/prompts": "^1.7.0",
-        "mssql": "^12.7.0",
-        "zod": "^4.4.3"
+        "@clack/prompts": "^1.9.0",
+        "mssql": "^12.8.9",
+        "zod": "^4.6.7"
     },
     "publishConfig": {
         "registry": "https://registry.npmjs.org/",

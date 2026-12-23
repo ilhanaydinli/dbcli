@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test'
 
-import { buildMongoHostUri, buildMongoUri } from '@/helpers/mongo-uri'
+import { buildMongoHostUri, buildMongoUri, setMongoUriPassword } from '@/helpers/mongo-uri'
 import type { DbConfig } from '@/interfaces'
 import { DbType } from '@/interfaces'
 
@@ -127,5 +127,44 @@ describe('buildMongoHostUri', () => {
         expect(buildMongoHostUri({ ...baseConfig, uri, authSource: 'admin' })).toBe(
             'mongodb://db.example.com:27017/?authSource=admin',
         )
+    })
+})
+
+describe('replica set uris', () => {
+    const uri =
+        'mongodb://root:secret@a.example.com:27017,b.example.com:27018/shopdb?replicaSet=rs0'
+
+    it('should replace the database and keep every host', () => {
+        expect(buildMongoUri({ ...baseConfig, uri }, 'other')).toBe(
+            'mongodb://root:secret@a.example.com:27017,b.example.com:27018/other?replicaSet=rs0',
+        )
+    })
+
+    it('should strip the database from the host uri', () => {
+        expect(buildMongoHostUri({ ...baseConfig, uri })).toBe(
+            'mongodb://root:secret@a.example.com:27017,b.example.com:27018/?replicaSet=rs0',
+        )
+    })
+
+    it('should refuse to target a database through an unparsable uri', () => {
+        expect(() => buildMongoUri({ ...baseConfig, uri: 'not a uri' }, 'other')).toThrow()
+    })
+})
+
+describe('setMongoUriPassword', () => {
+    it('should replace the password', () => {
+        expect(setMongoUriPassword('mongodb://root:old@a:1,b:2/shopdb', 'n@w')).toBe(
+            'mongodb://root:n%40w@a:1,b:2/shopdb',
+        )
+    })
+
+    it('should remove the password when empty', () => {
+        expect(setMongoUriPassword('mongodb://root:old@a:1/shopdb', '')).toBe(
+            'mongodb://root@a:1/shopdb',
+        )
+    })
+
+    it('should leave a uri without credentials untouched', () => {
+        expect(setMongoUriPassword('mongodb://a:1/shopdb', 'x')).toBe('mongodb://a:1/shopdb')
     })
 })

@@ -1,6 +1,8 @@
 import { log, spinner } from '@clack/prompts'
 
 import { ValidationError } from '@/errors'
+import { onKey, withEscapeIgnored } from '@/helpers/keyboard'
+import { parseMongoUri } from '@/helpers/mongo-uri'
 import type { DbConfig } from '@/interfaces'
 import { DbType } from '@/interfaces'
 import { DbNameSchema, zodValidate } from '@/validations'
@@ -15,7 +17,7 @@ const DB_TYPE_ICONS: Record<DbType, string> = {
 
 export function formatConnectionLabel(c: DbConfig): string {
     const icon = DB_TYPE_ICONS[c.type] ?? '🗄️'
-    const host = c.uri ? new URL(c.uri).hostname : c.host
+    const host = (c.uri && parseMongoUri(c.uri)?.hostname) || c.host
     return `${icon} ${c.name} (${host}:${c.database})`
 }
 
@@ -23,6 +25,12 @@ export function assertValidDbName(name: string): void {
     const result = zodValidate(DbNameSchema, name)
     if (result) {
         throw new ValidationError(result)
+    }
+}
+
+export function assertDifferentDbNames(currentName: string, newName: string): void {
+    if (currentName === newName) {
+        throw new ValidationError('New name must be different from the current name.')
     }
 }
 
@@ -95,7 +103,8 @@ export function parseConnectionUrl(url: string): ParsedConnectionUrl | null {
 
 export function parseMongoUrl(url: string): ParsedConnectionUrl | null {
     try {
-        const parsed = new URL(url)
+        const parsed = parseMongoUri(url)
+        if (!parsed) return null
         if (parsed.protocol !== 'mongodb:' && parsed.protocol !== 'mongodb+srv:') return null
 
         return {
@@ -153,6 +162,47 @@ export function parseMSSQLUrl(url: string): ParsedConnectionUrl | null {
     }
 }
 
+export function localDateStamp(date = new Date()): string {
+    const pad = (value: number): string => String(value).padStart(2, '0')
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+}
+
+export function summarizeToolError(output: string): string | undefined {
+    return output
+        .split('\n')
+        .map((line) => line.trim())
+        .find((line) => line.length > 0 && !/warning/i.test(line))
+}
+
+// Resolves to null when the user presses Esc; the action keeps running unobserved.
+export async function withCancellableSpinner<T>(
+    startMessage: string,
+    action: () => Promise<T>,
+    successMessage: string,
+    failureMessage: string,
+): Promise<T | null> {
+    const s = spinner()
+    let stopListening: (() => void) | undefined
+    const cancelled = new Promise<null>((resolve) => {
+        stopListening = onKey(
+            (key) => key.name === 'escape',
+            () => resolve(null),
+        )
+    })
+
+    s.start(`${startMessage} (Esc to cancel)`)
+    try {
+        const result = await withEscapeIgnored(() => Promise.race([action(), cancelled]))
+        s.stop(result === null ? 'Cancelled.' : successMessage)
+        return result
+    } catch (error) {
+        s.error(failureMessage)
+        throw error
+    } finally {
+        stopListening?.()
+    }
+}
+
 export async function withSpinner<T>(
     startMessage: string,
     action: () => Promise<T>,
@@ -162,7 +212,7 @@ export async function withSpinner<T>(
     const s = spinner()
     s.start(startMessage)
     try {
-        const result = await action()
+        const result = await withEscapeIgnored(action)
         s.stop(successMessage || 'Done')
         return result
     } catch (error) {
@@ -193,7 +243,7 @@ export async function withTimedSpinner<T>(
     s.start(startMessage)
     const start = Date.now()
     try {
-        const result = await action()
+        const result = await withEscapeIgnored(action)
         const elapsed = formatElapsed(Date.now() - start)
         s.stop(`${successMessage || 'Done'} (took ${elapsed})`)
         return result

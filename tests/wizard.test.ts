@@ -152,4 +152,22 @@ describe('runWizard', () => {
         expect(completed).toBe(false)
         expect(visited).toEqual(['skipped', 'b', 'skipped'])
     })
+
+    it('should start over from the first step when a step asks for a restart', async () => {
+        const visited: string[] = []
+
+        const completed = await runWizard([
+            async () => {
+                visited.push('a')
+                return true
+            },
+            async () => {
+                visited.push('b')
+                return visited.length > 2 ? true : 'restart'
+            },
+        ])
+
+        expect(completed).toBe(true)
+        expect(visited).toEqual(['a', 'b', 'a', 'b'])
+    })
 })

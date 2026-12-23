@@ -56,6 +56,7 @@ export interface DatabaseInfo {
 }
 
 export interface DatabaseAdapter {
+    readonly connectionError?: string
     testConnection(): Promise<boolean>
     listDatabases(): Promise<DatabaseInfo[]>
     getLocales(): Promise<{ locales: string[]; default: string }>

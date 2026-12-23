@@ -3,26 +3,33 @@ import { existsSync } from 'fs'
 import { dirname, join } from 'path'
 
 import { selectPath } from '@/cli/prompts'
+import { reportErrors } from '@/cli/report-errors'
 import { SettingsMenuAction } from '@/cli/types'
+import { runWizard } from '@/cli/wizard'
 import { ConfigManager } from '@/core/config-manager'
 import { EncryptedFileError } from '@/helpers/crypto'
-import { logError, logSuccess, logWarn } from '@/helpers/utils'
+import { localDateStamp, logError, logSuccess, logWarn } from '@/helpers/utils'
 import type { DbConfig } from '@/interfaces'
-import { PasswordRequiredSchema, RequiredStringSchema, zodValidate } from '@/validations'
+import { FilenameSchema, PasswordRequiredSchema, zodValidate } from '@/validations'
 
 const configManager = ConfigManager.getInstance()
 
 export async function showSettingsMenu(): Promise<void> {
+    let lastAction: SettingsMenuAction = SettingsMenuAction.ToggleVerbose
+
     while (true) {
         const fastImportOn = configManager.getPreference('fastImport') ?? false
         const skipIdxOn = configManager.getPreference('skipIndexes') ?? false
+        const verboseOn = configManager.getConfigs().some((c) => c.verbose)
+        const verboseLabel = `Toggle Verbose Mode — currently ${verboseOn ? 'ON' : 'OFF'}`
         const fastLabel = `Toggle Fast Import Mode (LOCAL PostgreSQL only — dangerous) — currently ${fastImportOn ? 'ON' : 'OFF'}`
         const skipIdxLabel = `Toggle Skip Indexes (LOCAL PG + Fast Import Mode only) — currently ${skipIdxOn ? 'ON' : 'OFF'}`
 
-        const action = await select({
+        const action: SettingsMenuAction | symbol = await select({
             message: 'Settings',
+            initialValue: lastAction,
             options: [
-                { label: 'Toggle Verbose Mode', value: SettingsMenuAction.ToggleVerbose },
+                { label: verboseLabel, value: SettingsMenuAction.ToggleVerbose },
                 { label: fastLabel, value: SettingsMenuAction.ToggleFastImport },
                 { label: skipIdxLabel, value: SettingsMenuAction.ToggleSkipIndexes },
                 { label: 'Export Connections', value: SettingsMenuAction.ExportConfig },
@@ -33,10 +40,9 @@ export async function showSettingsMenu(): Promise<void> {
 
         if (isCancel(action) || action === SettingsMenuAction.Back) return
 
-        const handler = menuActions[action as SettingsMenuAction]
-        if (handler) {
-            await handler()
-        }
+        lastAction = action as SettingsMenuAction
+        const handler = menuActions[lastAction]
+        if (handler) await reportErrors(handler)
     }
 }
 
@@ -50,24 +56,16 @@ const menuActions: Partial<Record<SettingsMenuAction, () => Promise<void>>> = {
 
 async function handleToggleVerbose(): Promise<void> {
     const configs = configManager.getConfigs()
-    const currentVerbose = configs.length > 0 ? configs.some((c: DbConfig) => c.verbose) : false
-
-    const verbose = await confirm({
-        message: 'Show detailed command output (Verbose Mode)?',
-        initialValue: currentVerbose,
-    })
-
-    if (isCancel(verbose)) return
-
     if (configs.length === 0) {
-        logWarn('No connections exist yet. Setting will apply to new connections.')
-    } else {
-        for (const c of configs) {
-            c.verbose = verbose as boolean
-            await configManager.updateConfig(c)
-        }
+        logWarn('Add a connection first; verbose mode is stored per connection.')
+        return
     }
-    logSuccess(`Verbose mode set to ${verbose ? 'ON' : 'OFF'}.`)
+
+    const verbose = !configs.some((c: DbConfig) => c.verbose)
+    for (const c of configs) {
+        await configManager.updateConfig({ ...c, verbose })
+    }
+    logSuccess(`Verbose mode turned ${verbose ? 'ON' : 'OFF'}.`)
 }
 
 async function handleToggleFastImport(): Promise<void> {
@@ -177,44 +175,80 @@ async function handleExportConfig(): Promise<void> {
         return
     }
 
-    const dirChoice = await selectPath({
-        message: 'Select output directory',
-        mode: 'directory',
-        initialDir: configManager.getPreference('lastConnectionConfigDir') ?? process.cwd(),
-    })
-    if (isCancel(dirChoice)) return
-    const outDir = dirChoice as string
-    configManager.setPreference('lastConnectionConfigDir', outDir)
+    const draft: { outDir?: string; encrypt?: boolean; password?: string; includePlain?: boolean } =
+        {}
 
-    const filename = await text({
-        message: 'Export filename',
-        placeholder: 'db-cli-connections.json',
-        initialValue: `db-cli-connections-${new Date().toISOString().slice(0, 10)}.json`,
-        validate: (value) => zodValidate(RequiredStringSchema, value),
-    })
-    if (isCancel(filename)) return
+    await runWizard([
+        async () => {
+            const dirChoice = await selectPath({
+                message: 'Select output directory',
+                mode: 'directory',
+                initialDir:
+                    draft.outDir ??
+                    configManager.getPreference('lastConnectionConfigDir') ??
+                    process.cwd(),
+            })
+            if (isCancel(dirChoice)) return false
+            draft.outDir = dirChoice as string
+            configManager.setPreference('lastConnectionConfigDir', draft.outDir)
+            return true
+        },
+        async () => {
+            const encrypt = await confirm({
+                message: 'Encrypt this export with a password?',
+                initialValue: draft.encrypt ?? true,
+            })
+            if (isCancel(encrypt)) return false
+            draft.encrypt = encrypt as boolean
+            return true
+        },
+        async () => {
+            if (draft.encrypt) {
+                const pass = await password({
+                    message: 'Enter encryption password',
+                    validate: (value) => zodValidate(PasswordRequiredSchema, value),
+                })
+                if (isCancel(pass)) return false
+                draft.password = pass as string
+                return true
+            }
 
-    const encryptSettings = await getEncryptionSettings()
-    if (!encryptSettings) return
+            const includePlain = await confirm({
+                message: 'Include database passwords in plain text? (NOT RECOMMENDED)',
+                initialValue: false,
+            })
+            if (isCancel(includePlain)) return false
+            draft.password = undefined
+            draft.includePlain = includePlain as boolean
+            return true
+        },
+        async () => {
+            const filename = await text({
+                message: 'Export filename',
+                initialValue: `db-cli-connections-${localDateStamp()}.json`,
+                validate: (value) => zodValidate(FilenameSchema, value),
+            })
+            if (isCancel(filename)) return false
 
-    const fullPath = join(outDir, filename as string)
-    const finalPath = encryptSettings.encrypt ? ensureEncExtension(fullPath) : fullPath
+            const fullPath = join(draft.outDir as string, filename as string)
+            const finalPath = draft.encrypt ? ensureEncExtension(fullPath) : fullPath
 
-    if (existsSync(finalPath)) {
-        const overwrite = await confirm({
-            message: `File '${finalPath}' already exists. Overwrite?`,
-            initialValue: false,
-        })
+            if (existsSync(finalPath)) {
+                const overwrite = await confirm({
+                    message: `File '${finalPath}' already exists. Overwrite?`,
+                    initialValue: false,
+                })
+                if (isCancel(overwrite) || !overwrite) {
+                    logWarn('Export cancelled.')
+                    return true
+                }
+            }
 
-        if (isCancel(overwrite) || !overwrite) {
-            logWarn('Export cancelled.')
-            return
-        }
-    }
-
-    configManager.exportToFile(finalPath, encryptSettings.password, encryptSettings.includePlain)
-
-    logExportSuccess(configs.length, finalPath, encryptSettings)
+            configManager.exportToFile(finalPath, draft.password, draft.includePlain)
+            logExportSuccess(configs.length, finalPath, draft)
+            return true
+        },
+    ])
 }
 
 async function handleImportConfig(): Promise<void> {
@@ -240,35 +274,15 @@ async function handleImportConfig(): Promise<void> {
     }
 }
 
-async function getEncryptionSettings() {
-    const encrypt = await confirm({
-        message: 'Encrypt this export with a password?',
-        initialValue: true,
-    })
-    if (isCancel(encrypt)) return null
-
-    if (encrypt) {
-        const pass = await password({
-            message: 'Enter encryption password',
-            validate: (value) => zodValidate(PasswordRequiredSchema, value),
-        })
-        if (isCancel(pass)) return null
-        return { encrypt: true, password: pass as string, includePlain: false }
-    }
-
-    const includePlain = await confirm({
-        message: 'Include database passwords in plain text? (NOT RECOMMENDED)',
-        initialValue: false,
-    })
-    if (isCancel(includePlain)) return null
-    return { encrypt: false, password: undefined, includePlain: includePlain as boolean }
-}
-
 function ensureEncExtension(path: string): string {
     return path.endsWith('.enc') ? path : `${path}.enc`
 }
 
-function logExportSuccess(count: number, path: string, settings: any) {
+function logExportSuccess(
+    count: number,
+    path: string,
+    settings: { encrypt?: boolean; includePlain?: boolean },
+): void {
     if (settings.encrypt) {
         logSuccess(`Exported ${count} connection(s) (ENCRYPTED) to ${path}`)
     } else {
@@ -290,17 +304,20 @@ function isEncryptedError(error: unknown): boolean {
     return error instanceof EncryptedFileError || (error as Error).name === 'EncryptedFileError'
 }
 
-async function handleEncryptedImport(filePath: string) {
-    const pass = await password({
-        message: 'File is encrypted. Enter password:',
-        validate: (value) => zodValidate(PasswordRequiredSchema, value),
-    })
-    if (isCancel(pass)) return
+async function handleEncryptedImport(filePath: string): Promise<void> {
+    while (true) {
+        const pass = await password({
+            message: 'File is encrypted. Enter password:',
+            validate: (value) => zodValidate(PasswordRequiredSchema, value),
+        })
+        if (isCancel(pass)) return
 
-    try {
-        const imported = await configManager.importFromFile(filePath, pass as string)
-        logSuccess(`Imported ${imported} new connection(s) (Decrypted).`)
-    } catch {
-        logError('Import failed: Invalid password or corrupted file')
+        try {
+            const imported = await configManager.importFromFile(filePath, pass as string)
+            logSuccess(`Imported ${imported} new connection(s) (Decrypted).`)
+            return
+        } catch {
+            logError('Import failed: Invalid password or corrupted file. Try again or press Esc.')
+        }
     }
 }

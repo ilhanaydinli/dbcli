@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'bun:test'
 
-import { formatElapsed, parseConnectionUrl, parseMongoUrl } from '@/helpers/utils'
+import {
+    formatConnectionLabel,
+    formatElapsed,
+    localDateStamp,
+    parseConnectionUrl,
+    parseMongoUrl,
+    summarizeToolError,
+} from '@/helpers/utils'
+import { DbType } from '@/interfaces'
 import {
     DbNameSchema,
     FilenameSchema,
@@ -233,5 +241,50 @@ describe('formatElapsed', () => {
         expect(formatElapsed(3_600_000)).toBe('1h')
         expect(formatElapsed(3_660_000)).toBe('1h 1m')
         expect(formatElapsed(7_500_000)).toBe('2h 5m')
+    })
+})
+
+describe('replica set uris', () => {
+    const uri = 'mongodb://user:pass@a.example.com:27018,b.example.com:27019/shopdb'
+
+    it('should parse using the first host', () => {
+        const result = parseMongoUrl(uri)
+        expect(result?.host).toBe('a.example.com')
+        expect(result?.port).toBe(27018)
+        expect(result?.database).toBe('shopdb')
+    })
+
+    it('should not break the connection label', () => {
+        const label = formatConnectionLabel({
+            id: 'x',
+            name: 'Cluster',
+            type: DbType.MongoDB,
+            host: 'localhost',
+            port: 27017,
+            user: '',
+            password: '',
+            database: 'shopdb',
+            ssl: false,
+            verbose: false,
+            uri,
+        })
+        expect(label).toContain('a.example.com:shopdb')
+    })
+})
+
+describe('summarizeToolError', () => {
+    it('should return the first meaningful line', () => {
+        const output = '\nmysql: [Warning] Using a password\nERROR 1045: Access denied\nmore'
+        expect(summarizeToolError(output)).toBe('ERROR 1045: Access denied')
+    })
+
+    it('should return undefined when there is no output', () => {
+        expect(summarizeToolError('\n')).toBeUndefined()
+    })
+})
+
+describe('localDateStamp', () => {
+    it('should use the local calendar day', () => {
+        expect(localDateStamp(new Date(2026, 0, 5, 0, 30))).toBe('2026-01-05')
     })
 })

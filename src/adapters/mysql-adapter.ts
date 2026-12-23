@@ -1,7 +1,14 @@
 import { note } from '@clack/prompts'
 
 import { AdapterError } from '@/errors'
-import { assertValidDbName, formatFileSize, logInfo } from '@/helpers/utils'
+import {
+    assertDifferentDbNames,
+    assertValidDbName,
+    formatFileSize,
+    logInfo,
+    logWarn,
+    summarizeToolError,
+} from '@/helpers/utils'
 import type { DatabaseAdapter, DatabaseInfo, DbConfig } from '@/interfaces'
 import { DbType } from '@/interfaces'
 
@@ -12,6 +19,7 @@ const DEFAULT_COLLATION = 'utf8mb4_unicode_ci'
 
 export class MySQLAdapter implements DatabaseAdapter {
     private static dependenciesChecked = false
+    connectionError?: string
     private mysqlPath = 'mysql'
     private mysqldumpPath = 'mysqldump'
 
@@ -73,7 +81,7 @@ export class MySQLAdapter implements DatabaseAdapter {
                 {
                     env: this.getEnv(),
                     stdout: 'ignore',
-                    stderr: 'ignore',
+                    stderr: 'pipe',
                 },
             )
 
@@ -92,8 +100,10 @@ export class MySQLAdapter implements DatabaseAdapter {
                 this.verbose('Connection successful')
                 return true
             }
+            this.connectionError = summarizeToolError(await new Response(proc.stderr).text())
             return false
         } catch (error) {
+            this.connectionError = (error as Error).message
             if ((error as Error).message === 'Connection timeout') {
                 this.verbose(`Connection timed out after ${CONNECTION_TIMEOUT_MS / 1000}s`)
             }
@@ -245,10 +255,10 @@ export class MySQLAdapter implements DatabaseAdapter {
     async renameDatabase(oldName: string, newName: string): Promise<void> {
         assertValidDbName(oldName)
         assertValidDbName(newName)
+        assertDifferentDbNames(oldName, newName)
         this.verbose(`Renaming '${oldName}' to '${newName}' (dump+restore)...`)
 
-        await this.createDatabase(newName)
-        await this.copyDatabaseContents(oldName, newName)
+        await this.copyToNewDatabase(oldName, newName)
         await this.dropDatabase(oldName)
 
         this.verbose(`Database renamed to '${newName}'`)
@@ -259,18 +269,32 @@ export class MySQLAdapter implements DatabaseAdapter {
         assertValidDbName(targetName)
         this.verbose(`Cloning '${sourceName}' to '${targetName}' (dump+restore)...`)
 
-        await this.createDatabase(targetName)
-        await this.copyDatabaseContents(sourceName, targetName)
+        await this.copyToNewDatabase(sourceName, targetName)
 
         this.verbose(`Database cloned to '${targetName}'`)
     }
 
+    private async copyToNewDatabase(sourceName: string, targetName: string): Promise<void> {
+        await this.createDatabase(targetName)
+        try {
+            await this.copyDatabaseContents(sourceName, targetName)
+        } catch (error) {
+            await this.dropDatabase(targetName).catch((e: Error) =>
+                logWarn(`Could not remove incomplete database '${targetName}': ${e.message}`),
+            )
+            throw error
+        }
+    }
+
     private async copyDatabaseContents(sourceName: string, targetName: string): Promise<void> {
-        const dumpProc = Bun.spawn([this.mysqldumpPath, ...this.getConnectionArgs(), sourceName], {
-            env: this.getEnv(),
-            stdout: 'pipe',
-            stderr: 'pipe',
-        })
+        const dumpProc = Bun.spawn(
+            [this.mysqldumpPath, ...this.getConnectionArgs(), '--routines', '--events', sourceName],
+            {
+                env: this.getEnv(),
+                stdout: 'pipe',
+                stderr: 'pipe',
+            },
+        )
 
         const restoreProc = Bun.spawn([this.mysqlPath, ...this.getConnectionArgs(), targetName], {
             env: this.getEnv(),

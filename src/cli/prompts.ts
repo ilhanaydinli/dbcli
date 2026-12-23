@@ -1,10 +1,12 @@
-import { autocomplete, isCancel, type Option } from '@clack/prompts'
+import { autocomplete, confirm, isCancel, type Option, text } from '@clack/prompts'
 import { existsSync, readdirSync, statSync } from 'fs'
 import { readdir, stat } from 'fs/promises'
 import { homedir } from 'os'
 import { basename, dirname, join, resolve } from 'path'
 
+import { reportErrors } from '@/cli/report-errors'
 import { LocaleMenuAction } from '@/cli/types'
+import { runWizard } from '@/cli/wizard'
 import { ConfigManager } from '@/core/config-manager'
 import { ConfigError, ConnectionError } from '@/errors'
 import {
@@ -12,10 +14,13 @@ import {
     formatFileSize,
     formatRelativeTime,
     logInfo,
+    logSuccess,
     logWarn,
+    withCancellableSpinner,
     withSpinner,
 } from '@/helpers/utils'
 import type { DatabaseAdapter, DatabaseInfo, DbConfig } from '@/interfaces'
+import { DbNameSchema, zodValidate } from '@/validations'
 
 const configManager = ConfigManager.getInstance()
 
@@ -43,6 +48,15 @@ export function selectWithSearch<T extends Primitive>(
         ...pinnedBottom.map((o) => o.value),
     ])
 
+    const matches = (search: string, option: Option<T>): boolean => {
+        const term = search.toLowerCase()
+        return [option.label, option.hint, option.value].some((field) =>
+            String(field ?? '')
+                .toLowerCase()
+                .includes(term),
+        )
+    }
+
     return autocomplete<T>({
         message: opts.message,
         options: [...pinnedTop, ...opts.items, ...pinnedBottom] as Option<T>[],
@@ -50,12 +64,8 @@ export function selectWithSearch<T extends Primitive>(
         placeholder: opts.placeholder ?? 'Type to search...',
         maxItems: opts.maxItems ?? 10,
         filter: (search, option) => {
-            if (pinnedValues.has(option.value)) return true
-            const term = search.toLowerCase()
-            const label = String(option.label ?? '').toLowerCase()
-            const hint = String(option.hint ?? '').toLowerCase()
-            const value = String(option.value ?? '').toLowerCase()
-            return label.includes(term) || hint.includes(term) || value.includes(term)
+            if (!pinnedValues.has(option.value)) return matches(search, option)
+            return !opts.items.some((item) => matches(search, item as Option<T>))
         },
     })
 }
@@ -68,12 +78,14 @@ function ensureConnectionsExist(): DbConfig[] {
     return configs
 }
 
-export async function pickConfig(): Promise<{ config: DbConfig; prompted: boolean } | null> {
+export async function pickConfig(
+    current?: DbConfig,
+): Promise<{ config: DbConfig; prompted: boolean } | null> {
     const configs = ensureConnectionsExist()
 
     if (configs.length === 1) {
         const config = configs[0] as DbConfig
-        logInfo(`Using default connection: ${formatConnectionLabel(config)}`)
+        if (!current) logInfo(`Using default connection: ${formatConnectionLabel(config)}`)
         return { config, prompted: false }
     }
 
@@ -84,6 +96,7 @@ export async function pickConfig(): Promise<{ config: DbConfig; prompted: boolea
             value: c.id,
             hint: c.group,
         })),
+        initialValue: current?.id,
     })
 
     if (isCancel(id)) return null
@@ -96,12 +109,69 @@ export async function pickConfig(): Promise<{ config: DbConfig; prompted: boolea
     return { config, prompted: true }
 }
 
-export async function fetchDatabaseList(adapter: DatabaseAdapter): Promise<DatabaseInfo[]> {
-    const connected = await adapter.testConnection()
-    if (!connected) {
-        throw new ConnectionError('Connection failed. Please check your credentials.')
-    }
-    return adapter.listDatabases()
+export async function loadDatabases(adapter: DatabaseAdapter): Promise<DatabaseInfo[] | null> {
+    const databases = await reportErrors(() =>
+        withCancellableSpinner(
+            'Connecting and fetching databases...',
+            async () => {
+                if (!(await adapter.testConnection())) {
+                    throw new ConnectionError(connectionFailure(adapter))
+                }
+                return adapter.listDatabases()
+            },
+            'Databases fetched.',
+            'Failed to fetch databases.',
+        ),
+    )
+    return databases ?? null
+}
+
+export function connectionFailure(adapter: DatabaseAdapter): string {
+    return `Connection failed: ${adapter.connectionError ?? 'please check your credentials.'}`
+}
+
+export async function createDatabaseWizard(adapter: DatabaseAdapter): Promise<string | null> {
+    const draft: { name?: string; locale?: string; serverDefault?: string } = {}
+
+    const completed = await runWizard([
+        async () => {
+            const name = await text({
+                message: 'Enter new database name',
+                initialValue: draft.name,
+                validate: (value) => zodValidate(DbNameSchema, value),
+            })
+            if (isCancel(name)) return false
+            draft.name = name as string
+            return true
+        },
+        async () => {
+            const result = await selectLocale(adapter)
+            if (!result) return false
+            draft.locale = result.locale
+            draft.serverDefault = result.serverDefault
+            return true
+        },
+        async () => {
+            const created = await reportErrors(async () => {
+                await adapter.createDatabase(draft.name as string, { locale: draft.locale })
+                return true
+            })
+            if (!created) return 'restart'
+
+            const locale = draft.locale || draft.serverDefault
+            logSuccess(
+                `Database '${draft.name}' created${locale ? ` with locale '${locale}'` : ''}.`,
+            )
+            return true
+        },
+    ])
+
+    return completed ? (draft.name as string) : null
+}
+
+export async function confirmGoBack(): Promise<boolean> {
+    const goBack = await confirm({ message: 'Go back and change something?' })
+    return !isCancel(goBack) && goBack
 }
 
 export function expandTilde(path: string): string {
@@ -214,6 +284,7 @@ async function manualPathEntry(opts: {
 }): Promise<string | symbol> {
     let baseDir = opts.initialDir
     let initialUserInput = baseDir.endsWith('/') ? baseDir : `${baseDir}/`
+    let typedPath = initialUserInput
 
     while (true) {
         const result = await autocomplete<string>({
@@ -221,6 +292,7 @@ async function manualPathEntry(opts: {
             initialUserInput,
             placeholder: baseDir,
             options: function () {
+                typedPath = this.userInput
                 const { dir } = parseInputPath(this.userInput, baseDir)
                 let entries: PathEntry[]
                 try {
@@ -265,19 +337,23 @@ async function manualPathEntry(opts: {
 
         if (isCancel(result)) return result
 
-        const path = result as string
-        try {
-            const st = statSync(path)
-            if (st.isDirectory()) {
-                if (opts.mode === 'directory') return path
-                baseDir = path
-                initialUserInput = `${path}/`
-                continue
-            }
-            return path
-        } catch {
-            return path
+        const path = (result as string | undefined) ?? resolve(baseDir, expandTilde(typedPath))
+        const isDirectory = existsSync(path) ? statSync(path).isDirectory() : undefined
+
+        if (isDirectory === undefined || (!isDirectory && opts.mode === 'directory')) {
+            const kind = opts.mode === 'directory' ? 'directory' : 'file'
+            logWarn(`No such ${kind}: ${path}`)
+            initialUserInput = typedPath
+            continue
         }
+
+        if (isDirectory && opts.mode === 'file') {
+            baseDir = path
+            initialUserInput = `${path}/`
+            continue
+        }
+
+        return path
     }
 }
 
@@ -335,10 +411,17 @@ export async function selectPath(opts: SelectPathOptions): Promise<string | symb
             hint: e.isDir ? '' : `${formatFileSize(e.size)} - ${formatRelativeTime(e.mtimeMs)}`,
         }))
 
+        const newestFile = entries.find((e) => !e.isDir)
+        const emptyNote =
+            opts.mode === 'file' && !newestFile && opts.extensions?.length
+                ? ` (no ${opts.extensions.join('/')} files here)`
+                : ''
+
         const choice = await selectWithSearch<string>({
-            message: `${opts.message} — ${currentDir}`,
+            message: `${opts.message} — ${currentDir}${emptyNote}`,
             pinnedTop,
             items,
+            initialValue: newestFile?.path,
         })
 
         if (isCancel(choice)) return choice
@@ -376,7 +459,7 @@ export async function selectPath(opts: SelectPathOptions): Promise<string | symb
     }
 }
 
-export async function selectLocale(
+async function selectLocale(
     adapter: DatabaseAdapter,
 ): Promise<{ locale: string | undefined; serverDefault: string } | null> {
     const localeResult = await withSpinner(

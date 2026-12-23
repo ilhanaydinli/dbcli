@@ -3,10 +3,17 @@ import { existsSync } from 'fs'
 import { join } from 'path'
 
 import { AdapterFactory } from '@/adapters/adapter-factory'
-import { fetchDatabaseList, pickConfig, selectPath, selectWithSearch } from '@/cli/prompts'
+import {
+    confirmGoBack,
+    loadDatabases,
+    pickConfig,
+    selectPath,
+    selectWithSearch,
+} from '@/cli/prompts'
+import { reportErrors } from '@/cli/report-errors'
 import { runWizard } from '@/cli/wizard'
 import { ConfigManager } from '@/core/config-manager'
-import { withSpinner, withTimedSpinner } from '@/helpers/utils'
+import { localDateStamp, withTimedSpinner } from '@/helpers/utils'
 import type { DbConfig } from '@/interfaces'
 import { DbType } from '@/interfaces'
 import { FilenameSchema, zodValidate } from '@/validations'
@@ -21,21 +28,17 @@ export async function showExportMenu(): Promise<void> {
         filename?: string
     } = {}
 
-    const completed = await runWizard([
+    await runWizard([
         async () => {
-            const picked = await pickConfig()
+            const picked = await pickConfig(draft.config)
             if (!picked) return false
             draft.config = picked.config
             return picked.prompted ? true : 'skip'
         },
         async () => {
             const adapter = AdapterFactory.createAdapter(draft.config as DbConfig)
-            const databases = await withSpinner(
-                'Testing connection and fetching databases...',
-                () => fetchDatabaseList(adapter),
-                'Databases fetched.',
-                'Failed to fetch databases.',
-            )
+            const databases = await loadDatabases(adapter)
+            if (!databases) return false
 
             const database = await selectWithSearch<string>({
                 message: 'Select Database to Export',
@@ -63,19 +66,22 @@ export async function showExportMenu(): Promise<void> {
         },
         async () => {
             const ext = draft.config?.type === DbType.MongoDB ? 'archive' : 'sql'
-            const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '')
+            const stamp = localDateStamp().replaceAll('-', '')
 
             while (true) {
                 const filename = await text({
-                    message: `Output filename (default: dump_YYYYMMDD.${ext})`,
+                    message: 'Output filename',
                     initialValue: draft.filename ?? `dump_${draft.database}_${stamp}.${ext}`,
                     validate: (value) => zodValidate(FilenameSchema, value),
                 })
                 if (isCancel(filename)) return false
 
-                const candidate = join(draft.outDir as string, filename as string)
+                const name = (filename as string).endsWith(`.${ext}`)
+                    ? (filename as string)
+                    : `${filename as string}.${ext}`
+                const candidate = join(draft.outDir as string, name)
                 if (!existsSync(candidate)) {
-                    draft.filename = filename as string
+                    draft.filename = name
                     return true
                 }
 
@@ -86,25 +92,29 @@ export async function showExportMenu(): Promise<void> {
                 if (isCancel(overwrite)) return false
 
                 if (overwrite) {
-                    draft.filename = filename as string
+                    draft.filename = name
                     return true
                 }
 
                 draft.filename = undefined
             }
         },
+        async () => {
+            const targetConfig = {
+                ...(draft.config as DbConfig),
+                database: draft.database as string,
+            }
+            const fullPath = join(draft.outDir as string, draft.filename as string)
+            const exported = await reportErrors(async () => {
+                await withTimedSpinner(
+                    `Exporting database '${targetConfig.database}'...`,
+                    () => AdapterFactory.createAdapter(targetConfig).export(fullPath),
+                    `Export completed successfully to ${fullPath}`,
+                    'Export failed',
+                )
+                return true
+            })
+            return exported ?? !(await confirmGoBack())
+        },
     ])
-
-    if (!completed) return
-
-    const targetConfig = { ...(draft.config as DbConfig), database: draft.database as string }
-    const fullPath = join(draft.outDir as string, draft.filename as string)
-    const targetAdapter = AdapterFactory.createAdapter(targetConfig)
-
-    await withTimedSpinner(
-        `Exporting database '${targetConfig.database}'...`,
-        () => targetAdapter.export(fullPath),
-        `Export completed successfully to ${fullPath}`,
-        'Export failed',
-    )
 }
